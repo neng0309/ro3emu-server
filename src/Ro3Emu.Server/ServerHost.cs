@@ -262,9 +262,11 @@ public static partial class ServerHost
         // Mount energy meters (EnergyConfig._iBelongMount): BuffService cannot take MountService (MountService -> SceneService -> BuffService).
         app.Services.GetRequiredService<MountService>().Changed.Add(app.Services.GetRequiredService<BuffService>().MountsChangedAsync);
         app.Services.GetRequiredService<CharacterService>().ExpCredited.Add(app.Services.GetRequiredService<CheatMonitor>().ExpGained);
-        // Stats memoize per loop work item (CharacterService.Stats).
+        // Stats memoize across short tick windows on hot combat/ticker paths (CharacterService.Stats).
         var statsLoop = app.Services.GetRequiredService<GameLoop>();
-        app.Services.GetRequiredService<CharacterService>().WorkSerial = () => statsLoop.WorkSerial;
+        var statsCharacter = app.Services.GetRequiredService<CharacterService>();
+        statsCharacter.WorkSerial = () => statsLoop.WorkSerial;
+        statsCharacter.TickSerial = () => statsLoop.TickSerial;
         // Team chat channels (ChatService cannot take TeamService: TeamService -> ChatService).
         app.Services.GetRequiredService<ChatService>().TeamChannelAllowed = app.Services.GetRequiredService<TeamService>().ChannelAllowed;
         app.Use(async (context, next) =>
@@ -379,6 +381,8 @@ public static partial class ServerHost
         app.Services.GetRequiredService<ChatService>().TextSent.Add(questTasks.OnChatSent); // 103020
         app.Services.GetRequiredService<MountService>().RideChanged.Add(s => { questTasks.OnStateChanged(s); return Task.CompletedTask; }); // 101021
         app.Services.GetRequiredService<GuildService>().MembershipChanged.Add(app.Services.GetRequiredService<GuildVoiceService>().OnMembershipChanged);
+        app.Services.GetRequiredService<GuildService>().GuildIdChanged.Add(s =>
+            app.Services.GetRequiredService<GameLoop>().Post(() => app.Services.GetRequiredService<Maps.World>().ReshowPlayerAsync(s)));
         app.Services.GetRequiredService<GuildService>().RightsChanged.Add(app.Services.GetRequiredService<GuildVoiceService>().OnRightsChanged);
         // The Tavern's achievements: 106007 counts the daily quest's deliveries, 106008 reads the Star Power.
         var achievements = app.Services.GetRequiredService<AchievementService>();
