@@ -26,7 +26,7 @@ public sealed partial class TradeTests : IAsyncLifetime
         var (httpPort, microPort, gamePort) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort; o.MicroGatePort = microPort; o.GameGatePort = gamePort;
         }, _clock);
         await _app.StartAsync();
@@ -36,7 +36,6 @@ public sealed partial class TradeTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -358,13 +357,6 @@ public sealed partial class TradeTests : IAsyncLifetime
         Assert.Equal(0, (await Next(seller, TradeService.OwnBooth, CQueryPlayerBoothInfoResp.Parser)).Data.TotalCount);
     }
 
-    private static string RepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) return dir.FullName;
-        throw new DirectoryNotFoundException("repository root");
-    }
-
 
     private sealed class MutableClock : TimeProvider
     {
@@ -422,5 +414,56 @@ public sealed partial class TradeTests : IAsyncLifetime
         Assert.Equal(0, delisted.Result);
         Assert.Empty(delisted.BoothInfos);
         Assert.Contains(await Mail(seller, (long)seller.Self!.Uuid), m => m.Template == 1066);
+    }
+
+    [ClientDataFact]
+    public async Task MaturedAndExpiredListingReturnsOnlyRemainingQuantityAfterPartialPreorder()
+    {
+        await using var seller = await InWorld("Seller");
+        await using var buyer = await InWorld("Buyer");
+        await Gm("seller", "!lvl 30"); await Gm("buyer", "!lvl 30");
+        await Gm("seller", "!item 1450100 3"); await Gm("seller", "!item 2 50000");
+        await Gm("buyer", "!item 1 2000000");
+        long sellerId = (long)seller.Self!.Uuid;
+        long guid = Assert.Single(Items(seller), i => i.Entry == 1450100).Guid;
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 2000000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.Equal(0, listed.Result);
+        var booth = Assert.Single(listed.BoothInfos);
+
+        // Move the seller's remaining 2 units into the same publicity listing so a single preorder fills it partially.
+        var market = _app.Services.GetRequiredService<MarketStore>();
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        Assert.Equal(0, await loop.InvokeAsync(() => market.RunMaintenanceAsync(tx =>
+        {
+            var owner = tx.Role(sellerId);
+            var extra = owner.Items.Single(i => i.Entry == 1450100);
+            owner.Items.Remove(extra);
+            var row = tx.Get<TradeService.Listing>(TradeService.Listings, booth.SkuId)!;
+            row.Quantity = 3;
+            row.Item.Stack = 3;
+            tx.Put(TradeService.Listings, row.Sku, row);
+            return 0;
+        })));
+
+        await buyer.SendGameAsync(TradeService.Preorder, new CPreTradeTopRequest
+        {
+            SkuId = booth.SkuId, SpuId = booth.SpuId, ItemId = 1450100,
+            Price = 2000000, TotalPrice = 2000000, TotalQuantity = 1,
+        });
+        Assert.Equal(0, (await Next(buyer, TradeService.Preorder, CPreTradeTopResponse.Parser)).Result);
+
+        // Jump past both publicity maturity (1800 s) and top listing expiration (168 h) so both loops hit the SKU.
+        _clock.Advance(TimeSpan.FromDays(8));
+        await seller.SendGameAsync(TradeService.OwnBooth, new QueryPlayerBoothInfoRequest());
+        Assert.Equal(0, (await Next(seller, TradeService.OwnBooth, CQueryPlayerBoothInfoResp.Parser)).Data.TotalCount);
+
+        var bought = Assert.Single(await Mail(buyer, (long)buyer.Self!.Uuid), m => m.Template == 1064);
+        Assert.Equal(1, Assert.Single(bought.Goods.Items).Stack);
+        var sellerMail = await Mail(seller, (long)seller.Self!.Uuid);
+        Assert.Single(sellerMail, m => m.Template == 1063);
+        var returned = Assert.Single(sellerMail, m => m.Template == 1067);
+        Assert.Equal(2, Assert.Single(returned.Goods.Items).Stack);
     }
 }

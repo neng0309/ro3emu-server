@@ -28,6 +28,10 @@ public abstract class WorldUnit
     public float Z { get; set; }
     public float Face { get; set; }
 
+    /// <summary>The realm's clock, assigned when the unit is added to a map.</summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
+    protected long NowMs => Clock.GetUtcNow().ToUnixTimeMilliseconds();
+
     /// <summary>The grid cell the unit is filed under (MapInstance).</summary>
     internal (int X, int Z) Cell { get; set; }
 
@@ -62,7 +66,7 @@ public sealed class MapInstance(long sceneEntry, World world) : IGameTicker
 
     private readonly List<WorldUnit> _units = [];
     // Membership for Contains: every walk's unit refresh asks it per candidate, and a field map holds ~1500 units
-    // (as a list scan it was 13% of the loop's work at 500 players, stage G).
+    // (as a list scan it was 13% of the loop's work at 500 players).
     private readonly HashSet<WorldUnit> _members = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(int, int), List<WorldUnit>> _cells = [];
     private readonly List<WorldUnit> _far = [];
@@ -80,6 +84,7 @@ public sealed class MapInstance(long sceneEntry, World world) : IGameTicker
 
     internal void Add(WorldUnit unit)
     {
+        unit.Clock = world.Clock;
         _resting = false;
         _units.Add(unit);
         _members.Add(unit);

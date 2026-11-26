@@ -28,7 +28,7 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
         _app = ServerHost.Create([], o =>
         {
             o.DataDir = _dataDir;
-            o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort;
             o.MicroGatePort = microPort;
             o.GameGatePort = gamePort;
@@ -41,7 +41,6 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
     {
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -376,12 +375,12 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
         var scroll = await Give(Scroll, stack);
         await Gm("alice", "!item 2 10000");
         string before = Snapshot();
-        long version = Session().SyncVersions[CharacterService.ItemsSync];
+        long version = Session().Profile.SyncVersions[CharacterService.ItemsSync];
         string target = failCurrency ? $"role WHEN NEW.id = {Session().Role!.Id}" : $"item WHEN NEW.guid = {gear.Guid}";
         ExecuteSql($"CREATE TRIGGER fail_enchant BEFORE UPDATE ON {target} BEGIN SELECT RAISE(ABORT, 'injected enchant write failure'); END;");
         Assert.Equal(ErrorCodes.Unknown, (await Apply(alice, gear.Guid, scroll.Guid)).Result);
         Assert.Equal(before, Snapshot());
-        Assert.Equal(version, Session().SyncVersions[CharacterService.ItemsSync]);
+        Assert.Equal(version, Session().Profile.SyncVersions[CharacterService.ItemsSync]);
         ExecuteSql("DROP TRIGGER fail_enchant;");
         Assert.Equal(0, (await Apply(alice, gear.Guid, scroll.Guid)).Result);
         // A completed task award may have replaced the inventory snapshot since Give returned.
@@ -455,7 +454,7 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
 
         static void Deploy(GameSession s, long mark, int echoes, int lit)
         {
-            s.Emblems.Plans[s.Emblems.CurrentPlan].Slots.Clear();
+            s.Profile.Emblems.Plans[s.Profile.Emblems.CurrentPlan].Slots.Clear();
             s.Items.RemoveAll(i => i.Entry == echo);
             for (int slot = 1; slot <= echoes; slot++)
             {
@@ -466,7 +465,7 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
                 };
                 for (int i = 0; i < lit; i++) item.Attrs[1021 + i] = mark;
                 s.Items.Add(item);
-                s.Emblems.Plans[s.Emblems.CurrentPlan].Slots[slot] = item.Guid;
+                s.Profile.Emblems.Plans[s.Profile.Emblems.CurrentPlan].Slots[slot] = item.Guid;
             }
         }
     }
@@ -606,6 +605,7 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
                         entry INTEGER NOT NULL, stack INTEGER NOT NULL, pack INTEGER NOT NULL, sort INTEGER NOT NULL,
                         grid INTEGER NOT NULL DEFAULT 0, attrs TEXT);
                     INSERT INTO item (role_id, entry, stack, pack, sort, attrs) VALUES ($role, 2030540, 1, 2, 1, '{"3":1,"30":103,"60":100}');
+                    PRAGMA user_version = 0;
                     """, ("$role", roleId));
         }
         new AccountStore(options).Dispose(); // opening the old database migrates it; a second open must be harmless
@@ -643,13 +643,6 @@ public sealed class AppraiseEnchantTests : IAsyncLifetime
     private void ExecuteSql(string sql)
     {
         FixtureSql.Execute(Service<AccountStore>(), sql);
-    }
-
-    private static string RepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) return dir.FullName;
-        throw new DirectoryNotFoundException("repository root");
     }
 
 }

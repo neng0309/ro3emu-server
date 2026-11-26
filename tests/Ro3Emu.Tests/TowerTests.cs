@@ -28,7 +28,7 @@ public sealed class TowerTests : IAsyncLifetime
         _app = ServerHost.Create([], o =>
         {
             o.DataDir = _dataDir;
-            o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort;
             o.MicroGatePort = microPort;
             o.GameGatePort = gamePort;
@@ -44,7 +44,6 @@ public sealed class TowerTests : IAsyncLifetime
     {
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -146,7 +145,7 @@ public sealed class TowerTests : IAsyncLifetime
                 // Controlled combat fixture: shorten the fight after asserting the configured spawn HP.
                 // The ordinary 31102 cast and shared damage/death callbacks still determine the outcome.
                 monster.Hp = 1;
-                monster.Advance(MonsterService.NowMs);
+                monster.Advance(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 monster.Moving = false;
                 monster.NextRoamMs = long.MaxValue;
                 position = monster.Pos;
@@ -187,7 +186,7 @@ public sealed class TowerTests : IAsyncLifetime
         await Eligible(alice);
         await OnLoop(() =>
         {
-            Session(alice).Tower!.ChallengeTime = DateTimeOffset.UtcNow.AddDays(-15).ToUnixTimeMilliseconds();
+            Session(alice).Instances.Tower!.ChallengeTime = DateTimeOffset.UtcNow.AddDays(-15).ToUnixTimeMilliseconds();
             return Task.CompletedTask;
         });
         var entered = await EnterFloor(alice, 1);
@@ -246,7 +245,7 @@ public sealed class TowerTests : IAsyncLifetime
             if (ready) break;
             Assert.True(DateTime.UtcNow < until, "suppression buff not applied");
         }
-        Assert.Equal(new TowerService.Suppression(5000001, -1000, -1000), Session(alice).TowerAttempt!.Suppressed);
+        Assert.Equal(new TowerService.Suppression(5000001, -1000, -1000), Session(alice).Instances.TowerAttempt!.Suppressed);
         Assert.All(floor, m =>
         {
             Assert.Equal(10000, m.DamageRatio);
@@ -276,7 +275,7 @@ public sealed class TowerTests : IAsyncLifetime
         await alice.SendGameAsync(TowerService.ClaimFirstPass, new ClimbTowerClaimFirstPassRewardReq());
         Assert.NotEqual(0, (await Next(alice, TowerService.ClaimFirstPass, ClimbTowerClaimFirstPassRewardRes.Parser)).Result);
         Assert.Equal(0, Count(alice, 1250709));
-        Assert.Null(Session(alice).TowerAttempt);
+        Assert.Null(Session(alice).Instances.TowerAttempt);
     }
 
     [ClientDataFact]
@@ -407,13 +406,13 @@ public sealed class TowerTests : IAsyncLifetime
         await other.SendGameAsync(TowerService.ClaimFirstPass, new ClimbTowerClaimFirstPassRewardReq());
         Assert.Equal(ErrorCodes.Unknown, (await Next(other, TowerService.ClaimFirstPass, ClimbTowerClaimFirstPassRewardRes.Parser)).Result);
         Assert.Equal(0, Count(other, 1250709));
-        Assert.Equal(0, Session(other).Tower!.ServerFirstPassClaimedLayer);
+        Assert.Equal(0, Session(other).Instances.Tower!.ServerFirstPassClaimedLayer);
         FailTowerWrites(false);
         await other.SendGameAsync(TowerService.ClaimFirstPass, new ClimbTowerClaimFirstPassRewardReq());
         var claim = await Next(other, TowerService.ClaimFirstPass, ClimbTowerClaimFirstPassRewardRes.Parser);
         Assert.Equal((0, 10L), (claim.Result, claim.ClaimedUpToLayer));
         Assert.Equal(10, Count(other, 1250709));
-        Assert.Equal(0, Session(other).Tower!.LayerConfID); // honor is independent of personal clears
+        Assert.Equal(0, Session(other).Instances.Tower!.LayerConfID); // honor is independent of personal clears
         await other.SendGameAsync(TowerService.ClaimFirstPass, new ClimbTowerClaimFirstPassRewardReq());
         Assert.Equal(ErrorCodes.Parameter, (await Next(other, TowerService.ClaimFirstPass, ClimbTowerClaimFirstPassRewardRes.Parser)).Result);
         Assert.Equal(10, Count(other, 1250709));
@@ -451,7 +450,7 @@ public sealed class TowerTests : IAsyncLifetime
         Assert.Equal(0, Count(alice, 1250709));
         foreach (var monster in a.Monsters) await Kill(alice, monster.Uuid);
         Assert.True((await Next(alice, TowerService.End, ClimTowerEndNotify.Parser)).ClimTowerResult);
-        Assert.False(Session(bob).TowerAttempt!.Settled);
+        Assert.False(Session(bob).Instances.TowerAttempt!.Settled);
         Assert.Equal(0, Count(bob, 1250709));
     }
 
@@ -465,15 +464,15 @@ public sealed class TowerTests : IAsyncLifetime
         Assert.Equal(ErrorCodes.SwitchingScenes, await StartRequest(alice, 1));
         await alice.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = RoleStore.SpawnSceneEntry });
         Assert.Equal(ErrorCodes.SceneMissing, (await Next(alice, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
-        Assert.False(Session(alice).TowerAttempt!.Loaded);
-        Assert.Empty(Session(alice).TowerAttempt!.Monsters);
+        Assert.False(Session(alice).Instances.TowerAttempt!.Loaded);
+        Assert.Empty(Session(alice).Instances.TowerAttempt!.Monsters);
         await alice.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = 2100001 });
         Assert.Equal(0, (await Next(alice, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
         await Next(alice, TowerService.DungeonInfo, DungeonBaseInfoNotify.Parser);
         await Next(alice, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser, v => v.Bases.Any(b => b.EntityTemplateID == 24000001));
         await alice.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = 2100001 });
         Assert.Equal(ErrorCodes.SceneMissing, (await Next(alice, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
-        Assert.Equal(2, Session(alice).TowerAttempt!.Monsters.Count);
+        Assert.Equal(2, Session(alice).Instances.TowerAttempt!.Monsters.Count);
     }
 
     [ClientDataFact]
@@ -482,7 +481,7 @@ public sealed class TowerTests : IAsyncLifetime
         await using var alice = await InWorld("Alice");
         await Eligible(alice);
         var a = await EnterFloor(alice, 1);
-        await OnLoop(() => { Session(alice).TowerAttempt!.StartedAt -= TimeSpan.FromSeconds(60); return Task.CompletedTask; });
+        await OnLoop(() => { Session(alice).Instances.TowerAttempt!.StartedAt -= TimeSpan.FromSeconds(60); return Task.CompletedTask; });
         await Kill(alice, a.Monsters[0].Uuid);
         var end = await Next(alice, TowerService.End, ClimTowerEndNotify.Parser);
         Assert.False(end.ClimTowerResult);
@@ -517,8 +516,7 @@ public sealed class TowerTests : IAsyncLifetime
             if (ReferenceEquals(monster, final)) staged.TrySetResult();
             return Task.CompletedTask;
         };
-        var hooks = Service<CombatService>().BeforeKilled;
-        hooks.Insert(hooks.FindIndex(h => h.Target is RewardService), stageNotice);
+        using var stageSub = Service<CombatService>().BeforeKilled.Subscribe(stageNotice, order: -1);
         FailTowerWrites(true);
         await alice.SendGameAsync(MsgId.Walk, new WalkReq { Pos = position, BStop = true, SpeedRate = 1 });
         await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = final.Uid });
@@ -536,7 +534,7 @@ public sealed class TowerTests : IAsyncLifetime
             if (await Service<GameLoop>().InvokeAsync(() => Task.FromResult(final.Hp == 1 || final.Dead))) break;
             Assert.True(DateTime.UtcNow < until, "the refused kill never restored the monster's HP");
         }
-        hooks.Remove(stageNotice);
+        stageSub.Dispose();
         Assert.False(final.Dead);
         Assert.Equal(1, final.Hp);
         Assert.False(await Service<CharacterService>().RewardSourceCommittedAsync(final.RewardSource!.Key));
@@ -546,8 +544,8 @@ public sealed class TowerTests : IAsyncLifetime
         Assert.Equal(4, Count(alice, 1250709));
         Assert.Equal(0, Count(alice, 1250701));
         Assert.Equal(4, Session(alice).Items.Where(i => i.Entry == 1250709).Sum(i => i.Stack));
-        Assert.Equal(0, Session(alice).Tower!.LayerConfID);
-        Assert.Empty(Session(alice).Tower!.RewardRecord);
+        Assert.Equal(0, Session(alice).Instances.Tower!.LayerConfID);
+        Assert.Empty(Session(alice).Instances.Tower!.RewardRecord);
         Assert.Empty(Service<RoleStore>().LoadTowerFirstPasses(1, 1));
         FailTowerWrites(false);
         await Task.Delay(600); // the walk in Kill cancels the swing above, which then holds the next one (CombatService.CancelCastAsync)
@@ -577,7 +575,7 @@ public sealed class TowerTests : IAsyncLifetime
             Vec3 position = null!;
             await OnLoop(() =>
             {
-                attempt = Session(alice).TowerAttempt!;
+                attempt = Session(alice).Instances.TowerAttempt!;
                 final = Service<World>().AllUnits().OfType<MonsterUnit>()
                     .Single(m => m.Uid == (long)entered.Monsters[1].Uuid);
                 final.Hp = 1;
@@ -603,23 +601,19 @@ public sealed class TowerTests : IAsyncLifetime
                 }
                 return Task.CompletedTask;
             };
-            var hooks = Service<CombatService>().BeforeKilled;
-            hooks.Insert(hooks.FindIndex(h => h.Target is RewardService), failApply);
+            using var failSub = Service<CombatService>().BeforeKilled.Subscribe(failApply, order: -1);
             // Held from here on: the fault closes the connection, after which the registry may already have dropped it.
             var session = Session(alice);
-            try
-            {
-                await alice.SendGameAsync(MsgId.Walk, new WalkReq { Pos = position, BStop = true, SpeedRate = 1 });
-                await alice.SendGameAsync(CombatService.UseSkill,
-                    new CastSkillReq { SkillId = 1000001, TargetId = final.Uid });
-                Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
-                await staged.Task.WaitAsync(Wait);
-                await faulted.Task.WaitAsync(Wait);
-                // The child reward permit aborts first; the parent cast then finalizes the paid death.
-                for (int i = 0; i < 100 && (!session.Channel.PeerClosed || !final.Dead); i++) await Task.Delay(20);
-                Assert.True(session.Channel.PeerClosed);
-            }
-            finally { hooks.Remove(failApply); }
+            await alice.SendGameAsync(MsgId.Walk, new WalkReq { Pos = position, BStop = true, SpeedRate = 1 });
+            await alice.SendGameAsync(CombatService.UseSkill,
+                new CastSkillReq { SkillId = 1000001, TargetId = final.Uid });
+            Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+            await staged.Task.WaitAsync(Wait);
+            await faulted.Task.WaitAsync(Wait);
+            // The child reward permit aborts first; the parent cast then finalizes the paid death.
+            for (int i = 0; i < 100 && (!session.Channel.PeerClosed || !final.Dead); i++) await Task.Delay(20);
+            Assert.True(session.Channel.PeerClosed);
+            failSub.Dispose();
             Assert.Equal(1, applyFaults);
             Assert.True(final.Dead);
             Assert.True(final.RewardSettlement!.Committed);
@@ -634,13 +628,12 @@ public sealed class TowerTests : IAsyncLifetime
         }
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         await InitializeAsync();
         await using var recovered = await InWorld("Alice", create: false);
         Assert.Null(Service<InstanceService>().Find(room));
-        Assert.Null(Session(recovered).TowerAttempt);
-        Assert.Equal(1, Session(recovered).Tower!.LayerConfID);
-        Assert.True(Session(recovered).Tower!.RewardRecord[1]);
+        Assert.Null(Session(recovered).Instances.TowerAttempt);
+        Assert.Equal(1, Session(recovered).Instances.Tower!.LayerConfID);
+        Assert.True(Session(recovered).Instances.Tower!.RewardRecord[1]);
         Assert.Equal(5, Count(recovered, 1250709));
         Assert.Equal(9, Count(recovered, 1250701));
     }
@@ -708,13 +701,13 @@ public sealed class TowerTests : IAsyncLifetime
         Assert.Empty(end.RewardNotify.Rewards);
         Assert.True(Session(alice).Dead);
         Assert.Equal(0, Count(alice, 1250709));
-        Assert.Empty(Session(alice).Tower!.RewardRecord);
+        Assert.Empty(Session(alice).Instances.Tower!.RewardRecord);
         await alice.SendGameAsync(TowerService.LeaveDungeon, new LeaveDungeonReq());
         Assert.Equal(0, (await Next(alice, TowerService.LeaveDungeon, LeaveDungeonRsp.Parser)).Result);
         await Next(alice, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser);
         await Task.Delay(1200); // pending normal attacks cannot deliver a second result after leaving
         Assert.Single(alice.Inbox.Snapshot(), e => e.IsGame(TowerService.End));
-        Assert.Null(Session(alice).TowerAttempt);
+        Assert.Null(Session(alice).Instances.TowerAttempt);
     }
 
     [ClientDataFact]
@@ -738,7 +731,7 @@ public sealed class TowerTests : IAsyncLifetime
         var s = Session(alice);
         Assert.False(s.Dead);
         Assert.Equal(Service<CharacterService>().Stats(s)[101], Service<CharacterService>().Stats(s)[2000]);
-        Assert.Equal(retry.Instance, s.TowerAttempt!.InstanceId);
+        Assert.Equal(retry.Instance, s.Instances.TowerAttempt!.InstanceId);
     }
 
     [ClientDataFact]
@@ -781,7 +774,7 @@ public sealed class TowerTests : IAsyncLifetime
         await Eligible(alice);
         var a = await EnterFloor(alice, 6);
         Assert.Single(a.Monsters);
-        Assert.Equal(4, Session(alice).TowerAttempt!.Spawns.Count);
+        Assert.Equal(4, Session(alice).Instances.TowerAttempt!.Spawns.Count);
         await alice.SendGameAsync(TowerService.LeaveDungeon, new LeaveDungeonReq());
         await Next(alice, TowerService.LeaveDungeon, LeaveDungeonRsp.Parser);
         var sw = await Next(alice, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser);
@@ -790,7 +783,7 @@ public sealed class TowerTests : IAsyncLifetime
         await Task.Delay(3200); // all three delayed waves are due; none may resurrect the abandoned attempt
         await OnLoop(() =>
         {
-            Assert.Null(Session(alice).TowerAttempt);
+            Assert.Null(Session(alice).Instances.TowerAttempt);
             Assert.DoesNotContain(Service<World>().AllUnits(), u => u.InstanceId == a.Instance);
             return Task.CompletedTask;
         });
@@ -813,7 +806,7 @@ public sealed class TowerTests : IAsyncLifetime
         await using var relog = await InWorld("Alice", create: false);
         Assert.Equal(RoleStore.SpawnSceneEntry, Session(relog).SceneEntry);
         Assert.Equal(0, Session(relog).InstanceId);
-        Assert.Null(Session(relog).TowerAttempt);
+        Assert.Null(Session(relog).Instances.TowerAttempt);
         Assert.Equal(0, Count(relog, 1250709));
         await OnLoop(() => { Assert.DoesNotContain(Service<World>().AllUnits(), u => u.InstanceId == instance); return Task.CompletedTask; });
     }
@@ -827,13 +820,6 @@ public sealed class TowerTests : IAsyncLifetime
             await Task.Delay(20);
         }
         Assert.Fail("role did not disconnect");
-    }
-
-    private static string RepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) return dir.FullName;
-        throw new DirectoryNotFoundException("repository root");
     }
 
     /// <summary>
