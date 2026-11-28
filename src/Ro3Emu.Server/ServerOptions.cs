@@ -226,6 +226,9 @@ public sealed class ServerOptions
     /// </summary>
     public int GiftCodeAttemptsPerMinute { get; set; } = 10;
 
+    /// <summary>Chat voice messages (ChatService.Voice): clips the client hooks record, kept in memory for fetching.</summary>
+    public ChatVoiceOptions ChatVoice { get; set; } = new();
+
     /// <summary>Team voice relay proof of concept (Voice/, docs TBD). Off until a port is set.</summary>
     public VoiceOptions Voice { get; set; } = new();
 
@@ -297,8 +300,10 @@ public sealed class ServerOptions
     public List<FieldExpRule> FieldExpRates { get; set; } = [];
 
     /// <summary>
-    /// Kill EXP shared with the killer's party (Ro3Emu:PartyExpShare). Off by default: the killer alone gets a kill's EXP, as
-    /// on the original server. (inferred: the original had no such knob; the client's own party bonus is TeamExpBuffNum.)
+    /// Kill EXP shared with the killer's party (Ro3Emu:PartyExpShare). On by default (owner, 27 Nov 2026), Split. The client
+    /// says nothing on how the original split a kill's EXP; its party tip only promises the TeamExpBuffNum bonus for
+    /// fighting together on one field map (Localization 24112-24116). `Enabled: false` gives a kill's EXP to the killer
+    /// alone. (inferred)
     /// </summary>
     public PartyExpShareOptions PartyExpShare { get; set; } = new();
 
@@ -362,6 +367,10 @@ public sealed class TestingOptions
     /// <summary>Load tests only: the database writer sleeps this long (0-1000 ms) before every commit, emulating a slow
     /// disk such as a VPS one, so loop waits on the writer reproduce on a fast local disk. 0 is off.</summary>
     public int WriterCommitDelayMs { get; set; }
+
+    /// <summary>Tests only: every reuse of a memoized stat sheet (CharacterStatsService.Stats) is compared with a fresh
+    /// build and a difference throws, so a state change the memo does not notice fails the test that makes it.</summary>
+    public bool VerifyStatsCache { get; set; }
 }
 
 /// <summary>
@@ -548,6 +557,31 @@ public sealed class BackupOptions
 /// Team voice relay (Talk/Listen/Mute in the party panel). The listener only opens when <see cref="Port"/> is set;
 /// an off relay still answers the 77015 ticket request with port 0 so the client's menu can disable itself cleanly.
 /// </summary>
+/// <summary>
+/// Ro3Emu:ChatVoice (Game.ChatService.Voice): chat voice messages. The client's IM SDK recorded, stored and played clips;
+/// here the hooks record and play and the server keeps each clip in memory, for the players it reached only, until it
+/// expires. Clip length comes from PublicParamConfig VoiceDurationLimit (30 s).
+/// </summary>
+public sealed class ChatVoiceOptions
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>How long a clip can still be played.</summary>
+    public int ClipMinutes { get; set; } = 60;
+
+    /// <summary>All clips together; past it the oldest go first.</summary>
+    public int StoreMegabytes { get; set; } = 64;
+
+    /// <summary>Clips one account may have stored at once; past it its oldest go first.</summary>
+    public int AccountClips { get; set; } = 20;
+
+    /// <summary>Clips one player may send, "perSecond/burst".</summary>
+    public string Clips { get; set; } = "0.1/4";
+
+    /// <summary>Clip fetches one player may make, "perSecond/burst".</summary>
+    public string Fetches { get; set; } = "1/10";
+}
+
 public sealed class VoiceOptions
 {
     /// <summary>TCP port the voice gate listens on; 0 keeps the relay off.</summary>
@@ -700,12 +734,13 @@ public sealed class SpawnLimitRule
 }
 
 /// <summary>
-/// <see cref="ServerOptions.PartyExpShare"/>: with <see cref="Enabled"/>, a kill's Base EXP (after the level gap, the party
-/// bonus and FieldExpRates) is shared with the killer's party members who are alive on the same map line.
+/// <see cref="ServerOptions.PartyExpShare"/>: with <see cref="Enabled"/>, a kill's EXP pool (the Base EXP dropped times the
+/// party bonus) is shared with the killer's party members who are alive on the same map line (in a 40-member team, the
+/// killer's group of five). Each part then gets its recipient's own level gap, FieldExpRates rule and catch-up.
 /// </summary>
 public sealed class PartyExpShareOptions
 {
-    public bool Enabled { get; set; }
+    public bool Enabled { get; set; } = true;
     public PartyExpShareMode Mode { get; set; } = PartyExpShareMode.Split;
 }
 

@@ -628,7 +628,10 @@ public sealed partial class CombatEffectsService
 
     /// <summary>"Gain [Endure] while casting this skill" with no row in _kBuff1 (Flowing Shadow, Shadow Guard): its text links buff 903101.</summary>
     private const int EndureBuff = 903101;
-    private static bool EndureWhileCasting(string script) => script is "yingliu" or "yingliuS1" or "qianying";
+    // "Gain [Endure] while casting this skill": Flowing Shadow, Thousand Shadows, Shadow Loop and Shadow Guard, and the S1
+    // forms Freestyle Rap switches them to, which keep the text.
+    private static bool EndureWhileCasting(string script) => script is "yingliu" or "yingliuS1" or "qianying" or "qianyingS1"
+        or "chuanying" or "chuanyingS1" or "yuyingjie" or "yuyingjieS1";
 
     private int PilesFor(int buffId, int enemiesHit) => BuffConfig.Get(_data, buffId) is { MaxStack: > 1 } buff && SkillShieldRules.IsShield(buff)
         ? (int)Math.Clamp(enemiesHit, 1, buff.MaxStack) : 1;
@@ -1103,7 +1106,8 @@ public sealed partial class CombatEffectsService
             foreach (var modifier in DamageAdjusters.Handlers) amount = Math.Max(0, modifier(s, target, row, result, amount));
             foreach (var extra in ExtraHitDamage.Handlers) amount += Math.Max(0, extra(s, target, row, amount));
         }
-        return (PetCombatService.ApplyPetSupportResistance(amount, _buffs.UnitCombatAttributes(target), row, attacker.Element), result);
+        // The target's debuffs (damage taken, element resistances) are in its fighter's attributes, which Damage read.
+        return (amount, result);
     }
 
     /// <summary>Targets already slowed before this cast. Only Kuang Feng Xi Juan's second slow depends on that, so no

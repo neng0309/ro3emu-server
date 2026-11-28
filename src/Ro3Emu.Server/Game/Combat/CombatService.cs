@@ -148,6 +148,8 @@ public sealed partial class CombatService : IGameTicker
     public void PlayerMoved(GameSession s) => Casting.PlayerMoved(s);
     public JsonElement? EffectiveSkillRow(GameSession session, int requestedRowId) => Casting.EffectiveSkillRow(session, requestedRowId);
     internal JsonElement? ModeRow(GameSession session, int group, int level) => Casting.ModeRow(session, group, level);
+    internal JsonElement? RowInMode(int group, int level, int mode) => Casting.RowInMode(group, level, mode);
+    internal Task CastForPlayerAsync(GameSession s, JsonElement row, IReadOnlyList<MonsterUnit> targets) => Casting.CastForPlayerAsync(s, row, targets);
     public bool SkillModeAllowed(GameSession session, JsonElement row) => Casting.SkillModeAllowed(session, row);
     public bool CanQueueSkill(GameSession session, int group) => Casting.CanQueueSkill(session, group);
     public Task RefreshSkillParametersAsync(GameSession session) => Casting.RefreshSkillParametersAsync(session);
@@ -528,6 +530,8 @@ public sealed partial class CombatService : IGameTicker
         GrantedSkill.Subscribe((s, id) => SkillConfig.Get(_data, id) is { } row && skills.FollowUpStatus(s, row) != null);
         character.ProgressHandlers.Subscribe(buffs.ReconcileEnergyAsync);
         CastResolved.Subscribe(AutoCounterOnCastAsync, order: GuardianHookOrder);
+        CastResolved.Subscribe(ShieldBlockOnCastAsync, order: GuardianHookOrder);
+        TakenAsync.Subscribe((_, p, damage) => damage > 0 ? ShieldBlockStruckAsync(p) : Task.CompletedTask); // monster skills too
     }
 
     private long Now => _loop.NowMs;
@@ -753,6 +757,9 @@ public sealed partial class CombatService : IGameTicker
     /// <summary>Every JobConfig row has _iRace 2 (Demi-Human) and _iSize 2 (Medium).</summary>
     internal const int PlayerRace = 2, PlayerSize = 2;
 
+    /// <summary>A fighter's element for the element attributes (321-340): a monster's always, a player's never.</summary>
+    private static int UnitElement(Fighter f) => f.Kind != DamageAttributes.Kind.Player || f.Attributes == null ? f.Element : 0;
+
     /// <summary>What a hit reads on a player: the sheet without the buffs that have their own path and would count twice.</summary>
     internal Func<int, long> PlayerAttributes(GameSession p, StatSheet stats)
     {
@@ -829,9 +836,10 @@ public sealed partial class CombatService : IGameTicker
         dmg *= Math.Clamp(1 + DamageAttributes.CounteredElement(ElementFactor(element, b.Element), counterResistance) / 10000.0, 0.1, 10);
         if (a.Attributes == null && b.Attributes == null) return dmg;
         var row = new Data.Config.SkillConfig(skill);
-        // A player's Element here is the hit's, and the element monster attributes (321-340) only name monsters.
+        // A player's Element here is the hit's, and the element monster attributes (321-340) only name monsters: a monster's
+        // element counts with or without its debuffed attributes, a player's (attributes, Kind Player) never.
         return dmg * DamageAttributes.Factor(a.Attributes, b.Attributes, new DamageAttributes.Hit(magic, row.DistanceType == 2, !row.IsNormalAttack(_data), element,
-            a.Race, a.Size, a.Attributes == null ? a.Element : 0, b.Race, b.Size, b.Attributes == null ? b.Element : 0, a.Kind, b.Kind));
+            a.Race, a.Size, UnitElement(a), b.Race, b.Size, UnitElement(b), a.Kind, b.Kind));
     }
 
     /// <summary>
@@ -1227,6 +1235,7 @@ public sealed partial class CombatService : IGameTicker
         using var held = await CharacterService.Lock(s);
         if (s.Role == null || s.Progress == null || s.Dead || Now < s.NoRegenUntilMs) return;
         if (s.CurrentHp == null && s.CurrentSp == null) return; // unset = full (CharacterService.Stats): nothing to restore
+        _character.ReuseStatsInThisWork(s); // the sheet here and SetHpSpAsync's two reads before and after: one build
         var st = _character.Stats(s);
         if (st[2000] >= st[101] && st[2001] >= st[102]) return;
         long rehp = st[107] + st[101] * st.Data.GetValueOrDefault(1071) / 10000;
