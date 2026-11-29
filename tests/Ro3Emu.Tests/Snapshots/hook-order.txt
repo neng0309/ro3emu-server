@@ -175,6 +175,8 @@ CombatService.HealedAsync (3)
   TerritoryWarsService.BattleHealRecordedAsync
   SiegeService.SiegeHealRecordedAsync
   GuildLeagueService.HealedAsync
+CombatService.HealedRecipient (1)
+  MvpService.OnHealed
 CombatService.IncomingDamageAdjusters (3)
   RaidTrialsService.<WireCombat> lambda
   MvpService.<.ctor> lambda
@@ -401,7 +403,7 @@ SceneService.Leaving (28)
   EmojiService.LeavingAsync
 SceneService.LineSwitchChecks (1)
   WorldInteractionService.<.ctor> lambda
-SceneService.Loaded (26)
+SceneService.Loaded (27)
   DungeonService.LoadedAsync
   PronteraDefenseService.ApplyPrepBuffAsync
   AdventureActivityService.OnTreasureSceneLoadedAsync
@@ -411,6 +413,7 @@ SceneService.Loaded (26)
   FestivalService.LoadedAsync
   TrainingService.LoadedAsync
   GuildTechService.SyncAsync
+  GuildHomeService.StatuesLoadedAsync
   GuildCampfireService.LoadedAsync
   GuildHuntingService.LoadedAsync
   DraculaWeddingService.LoadedAsync

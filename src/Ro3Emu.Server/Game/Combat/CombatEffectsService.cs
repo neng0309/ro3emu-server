@@ -24,6 +24,7 @@ public sealed partial class CombatEffectsService
     private const uint AoiAttrChange = CombatService.AoiAttrChange;
     private const uint EntityBaseChange = CombatService.EntityBaseChange;
     private const int DisplayGfx = CombatService.DisplayGfx;
+    private const int DisplayWarningRange = SkillCastingService.DisplayWarningRange;
     private const int DefaultHitEffect = CombatService.DefaultHitEffect;
     private const int DemonRace = CombatService.DemonRace;
     private const int UndeadElement = CombatService.UndeadElement;
@@ -101,6 +102,7 @@ public sealed partial class CombatEffectsService
     private AsyncHook<GameSession, MonsterUnit, long> MonsterDamageApplied => _combat.MonsterDamageApplied;
     private OrderedHook<Func<GameSession, long, long>> ExtraHeal => _combat.ExtraHeal;
     private SyncHook<GameSession, long> Healed => _combat.Healed;
+    private SyncHook<GameSession, GameSession, long> HealedRecipient => _combat.HealedRecipient;
     private AsyncHook<GameSession, long> HealedAsync => _combat.HealedAsync;
     private AsyncHook<MonsterUnit, BossSkill, Vec3, Vec3, float> BossAreaLanded => _combat.BossAreaLanded;
     private Func<GameSession, int, Vec3?, Task>? MountFlightSwitch => _combat.MountFlightSwitch;
