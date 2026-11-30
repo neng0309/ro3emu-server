@@ -149,7 +149,11 @@ public sealed partial class BuffService
         if (id != ShieldStance || meter.Value < limit) return;
         meter.Value = 0;
         await AddCoreAsync(p, UltraBashBuff, UltraBashMs, p.Role!.Id, UltraBashCharges);
+        await ShieldStanceFull.InvokeAsync(p);
     }
+
+    /// <summary>Shield Stance filled and turned into Ultra Shield Bash piles (ResonancePassives: Accented Assault).</summary>
+    internal AsyncHook<GameSession> ShieldStanceFull { get; } = new("BuffService.ShieldStanceFull");
 
     /// <summary>Reflect Damage: "there is a ... 50% Chance, respectively, to grant you 1 stack of [Shield Stance]".</summary>
     internal async Task AddShieldStanceAsync(GameSession p)
@@ -222,6 +226,7 @@ public sealed partial class BuffService
     {
         if (p.Role == null) return;
         List<int>? recovered = null;
+        bool valueChanged = false;
         foreach (var (id, meter) in p.Combat.Energy)
         {
             if (meter.NextRecoverMs == 0 || meter.NextRecoverMs > now || _data.Row("EnergyConfig", id) is not { } row) continue;
@@ -229,19 +234,24 @@ public sealed partial class BuffService
             if (interval <= 0) { meter.NextRecoverMs = 0; continue; }
             long ticks = 1 + (now - meter.NextRecoverMs) / interval;
             long change = GameData.Int(row, "_iAutoRecoverValue");
-            meter.Value = Math.Clamp(meter.Value + ticks * change, 0, GameData.Int(row, "_iLimitValue"));
+            long value = Math.Clamp(meter.Value + ticks * change, 0, GameData.Int(row, "_iLimitValue"));
+            valueChanged |= value != meter.Value;
+            meter.Value = value;
             meter.LastRecoverMs = meter.NextRecoverMs + (ticks - 1) * interval;
             meter.NextRecoverMs += ticks * interval;
             (recovered ??= []).Add(id);
         }
-        if (recovered != null) _loop.PostOwned(p, () => SendRecoveredAsync(p, recovered), "energy recovery send");
+        if (recovered != null) _loop.PostOwned(p, () => SendRecoveredAsync(p, recovered, valueChanged), "energy recovery send");
     }
 
-    private async Task SendRecoveredAsync(GameSession p, List<int> ids)
+    /// <summary>The meters' notices always go out (the client shows their recovery clock). The Changed handlers (skill
+    /// parameters, stats) only run when a value moved: a full meter still recovers every interval, and rebuilding the
+    /// skill parameters and stats for an unchanged value was a large share of the loop at 1000 players.</summary>
+    private async Task SendRecoveredAsync(GameSession p, List<int> ids, bool valueChanged)
     {
         foreach (int id in ids)
             if (p.Combat.Energy.ContainsKey(id)) await SendEnergyAsync(p, id, (EPlayerEnergyChangeReason)1, notifyChanged: false);
-        foreach (var handler in Changed.Handlers) await handler(p);
+        if (valueChanged) foreach (var handler in Changed.Handlers) await handler(p);
     }
 
     private async Task SendEnergyAsync(GameSession p, int id, EPlayerEnergyChangeReason reason, bool notifyChanged = true)

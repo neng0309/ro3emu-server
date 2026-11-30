@@ -92,7 +92,7 @@ public sealed partial class SkillCastingService
         var row = EffectiveSkillRow(s, req.SkillId);
         var owned = req.OpUnitId == 0 || req.OpUnitId == s.Role?.Id ? null
             : s.Combat.SkillObjects.FirstOrDefault(u => u.Uid == req.OpUnitId && u.WorldScene == s.WorldScene && u.ExpiresMs > Now);
-        int error = s.Role == null || s.Progress == null || s.Dead || s.SceneLoading ? ErrorCodes.SkillBadState
+        int error = s.Role == null || s.Progress == null || s.Dead || s.SceneLoading || Bots.BotBrain.Sleeps(s) ? ErrorCodes.SkillBadState
             : row == null ? ErrorCodes.SkillUnknown
             : req.OpUnitId != 0 && req.OpUnitId != s.Role.Id && owned == null ? ErrorCodes.SkillRequirements
             : !float.IsFinite(req.Face) || req.TargetPos is { } pos && !Finite(pos) ? ErrorCodes.Parameter : 0;
@@ -459,7 +459,7 @@ public sealed partial class SkillCastingService
         return _skills.Level(s.Progress!, (int)GameData.Int(row, "_iSkillID")) >= GameData.Int(row, "_iLevel");
     }
 
-    internal MonsterUnit? FindMonster(long sceneId, long uid) => _world.Map(sceneId).Units.OfType<MonsterUnit>().FirstOrDefault(m => m.Uid == uid && !m.Dead);
+    internal MonsterUnit? FindMonster(long sceneId, long uid) => _world.Map(sceneId).WithUid(uid).OfType<MonsterUnit>().FirstOrDefault(m => !m.Dead);
     internal GameSession? FindPlayer(GameSession s, long uid, bool dead = false) => _world.PlayersIn(s.WorldScene).FirstOrDefault(p => p.Role?.Id == uid && p.Dead == dead);
     internal static bool Finite(Vec3 p) => float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z);
     internal static float Distance(Vec3 a, Vec3 b) => MonsterService.Distance(a.X, a.Z, b.X, b.Z);
@@ -762,6 +762,8 @@ public sealed partial class SkillCastingService
     {
         if (s.Role == null || s.Progress == null) return;
         using var held = await CharacterService.Lock(s);
+        // The loop ended while this swing waited for the lock (an interrupt, a sleeping bot's map): no swing after it.
+        if (s.Attack == null || Bots.BotBrain.Sleeps(s)) return;
         _character.ReuseStatsInThisWork(s);
         if (target != null && !CanHitMonster(s, target)) return;
         if (EffectiveSkillRow(s, skillId) is not { } row || !Learned(s, row) || !SkillModeAllowed(s, row)
@@ -778,7 +780,9 @@ public sealed partial class SkillCastingService
     internal async Task<bool> AdmitAutomaticCostAsync(GameSession s, JsonElement row, CastSkillReq request, long id)
     {
         var costs = ResolveCosts(s, row);
-        if (costs.Items.Count == 0) return true;
+        // Sacrifice's normal attack rows (modes 1-10 of 10011, 10012, 11400) cost [1, 2000, 0, 30]: "Each Normal Attack
+        // consumes 30 HP" holds for the loop's own swings too, not only for the ones the client sends.
+        if (costs is { Items.Count: 0, Attrs.Count: 0, Buffs.Count: 0, Energy.Count: 0, Invalid: false }) return true;
         if (ValidateCosts(s, costs).Error != 0 || !_buffs.CanSpendEnergy(s, row)) return false;
         var lease = s.Attachment;
         long scene = s.SceneGeneration, worldScene = s.WorldScene;

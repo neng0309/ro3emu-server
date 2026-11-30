@@ -73,6 +73,7 @@ public sealed partial class CharacterService
         // Rebuild after dropping the old snapshot: retained empty packs have no sortedIndex in a full
         // protobuf decode, but LC_DAL_Knapsack.InitPackData iterates that map for every supplied pack.
         if (ResendItemsWholeIfNeeded(session, now)) now = BuildItems(session);
+        KillBags?.Sent(session); // a held kill sync is in this one
         await SyncAsync(session, ItemsSync, now);
         if (stillOwner?.Invoke() == false) return;
         if (PruneEquipmentPlans(session))
@@ -209,7 +210,8 @@ public sealed partial class CharacterService
     {
         if (session.Progress == null) throw new InvalidOperationException("not in game");
         Ownership.LegacyOwnerScope? scope = null;
-        long? roleId = session.Role?.Id;
+        // A role that left (a logout racing a kill reward) cancels the work as a role change does below.
+        long? roleId = session.Role?.Id ?? throw new OperationCanceledException("Role left before the character gate was acquired.");
         var attachment = session.Attachment;
         bool acquired = false;
         try

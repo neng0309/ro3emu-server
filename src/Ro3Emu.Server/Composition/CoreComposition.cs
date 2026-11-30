@@ -53,6 +53,7 @@ internal static partial class CoreComposition
         services.AddHostedService<RealmStartupService>();
         // Starts before the loop: by then the host has built every hosted service and, through them, every ticker.
         services.AddHostedService<GameLoopTickers>();
+        services.AddHostedService<Diagnostics.LoopProfileLog>();
         services.AddHostedService(sp => sp.GetRequiredService<GameLoop>());
         services.AddSingleton<AccountStore>();
         services.AddSingleton<RoleStore>();
@@ -174,7 +175,7 @@ internal static partial class CoreComposition
         // Public status for the launcher's online pill: only a count, never account or character names. Read from the
         // loop's census, so anyone polling it adds no work to the loop.
         app.MapGet("/ro3emu/status", (Diagnostics.SessionCensus census) =>
-            Results.Json(new { online = true, players = census.Current.Roles.Count }));
+            Results.Json(new { online = true, players = census.Current.Roles.Count(r => !r.Bot) }));
         app.MapFallback((HttpContext context) =>
         {
             if (app.Logger.IsEnabled(LogLevel.Debug)) app.Logger.LogDebug("HTTP unhandled {Method} {Path}", context.Request.Method, context.Request.Path);
@@ -395,6 +396,7 @@ internal sealed class GameLoopTickers(IServiceProvider services) : IHostedServic
         Add<AdventureGroupService>();
         Add<GuildCaravanService>();
         Add<WildAfkService>();
+        Add<KillBagSync>(); // the held bag sync of kills, sent after a pause in the fight
         Add<MvpService>();
         Add<TerritoryWarsService>();
         Add<TerritoryEscortService>();
