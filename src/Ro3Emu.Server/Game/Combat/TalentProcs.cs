@@ -321,7 +321,7 @@ public sealed partial class TalentProcs
         combat.Killed.Subscribe(OnKilledAsync);
         combat.PlayerDied.Subscribe(OnDiedAsync);
         combat.PlayerKilled.Subscribe(OnPlayerKilledAsync);
-        character.ExtraAttributes.Subscribe(SoulReaperAttributes);
+        character.SubscribeVolatileAttributes(SoulReaperAttributes); // a kill changes it
     }
 
     /// <summary>
@@ -331,9 +331,7 @@ public sealed partial class TalentProcs
     /// </summary>
     private IReadOnlyList<(long Id, double Value)> BuffAttributes(long sourceId, JsonElement row, IReadOnlyList<(long Id, double Value)> pairs)
     {
-        GameSession? source = null;
-        foreach (var s in _sessions.All())
-            if (s.Role?.Id == sourceId) { source = s; break; }
+        var source = _sessions.ByRole(sourceId);
         if (source == null || source.TalentBuffAttributes.Count == 0 && source.TalentProcBuffs.Count == 0) return pairs;
         long group = new BuffConfig(row).BuffId;
         List<(long Id, double Value)>? changed = null;
