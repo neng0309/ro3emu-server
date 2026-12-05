@@ -134,6 +134,8 @@ public sealed partial class AdventureActivityService
         var c = session.Activities.ActivityRuntime.AdventureTreasure;
         if (c.PointId != 0 && c.Began + TreasureHuntSeconds <= Now)
         {
+            // Stage C3.3: a field checkpoint may hold activity_runtime; it is written first.
+            using var fieldHold = await FieldGainsService.HoldAsync(session);
             var runtime = CloneRuntime(session);
             runtime.AdventureTreasure = new AdventureTreasureCursor();
             var transaction = _roles.NewTransaction();
@@ -306,6 +308,8 @@ public sealed partial class AdventureActivityService
                     _treasureHelpers.TryRemove(dead.Uid, out _);
                     return;
                 }
+                // A field checkpoint may hold activity_runtime: it is written before the copy below.
+                using var fieldHold = await FieldGainsService.HoldAsync(owner);
                 var runtime = CloneRuntime(owner);
                 runtime.AdventureTreasure = new AdventureTreasureCursor { GroupId = cursor.GroupId };
                 // MailConfig 11603 (boss) / 1095 (elite): "Dig Rewards", claimed from the attachment.

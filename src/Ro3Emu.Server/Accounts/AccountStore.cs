@@ -160,6 +160,32 @@ public sealed partial class AccountStore : IDisposable
         Interlocked.Exchange(ref _failNextEconomyResolutionForTest, 0) != 0;
     internal RoleItemPlanBuilder NewTransaction() => new(this);
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string[]> _fieldGainsDirty = new();
+    /// <summary>A role with field kills in memory and the role parts (besides inventory and progress) they touched; null
+    /// when they are written.</summary>
+    internal void FieldGainsDirty(long role, IEnumerable<string>? parts)
+    {
+        if (parts != null) _fieldGainsDirty[role] = [.. parts];
+        else _fieldGainsDirty.TryRemove(role, out _);
+    }
+
+    /// <summary>Stage C3 fail-closed check: only a role's own field checkpoint writes its inventory or progress while
+    /// deferred kills are in memory. Anything else reached SQL without the barrier and would lose or double them.</summary>
+    private void RequireFieldGainsWritten(DbPlan plan)
+    {
+        if (_fieldGainsDirty.IsEmpty || plan is EconomyTransactionPlan { IsFieldCheckpoint: true }) return;
+        foreach (var key in plan.RoleWrites)
+            if (_fieldGainsDirty.TryGetValue(key.RoleId, out var parts) &&
+                (key.Part is RevisionStore.Inventory or RevisionStore.Progress || parts.Contains(key.Part)))
+                throw new InvalidOperationException($"{plan.Label} writes role {key.RoleId} before its field kills are written.");
+    }
+
+    private ItemGuidBlocks? _itemGuids;
+    /// <summary>Stage C2: item guids the loop hands out before their rows are written (field-kill checkpoints).</summary>
+    internal ItemGuidBlocks ItemGuids => LazyInitializer.EnsureInitialized(ref _itemGuids,
+        // Straight to the writer: its continuation runs on the thread pool, never back on a loop permit that has ended.
+        () => new(size => Writer.ExecuteAsync<long>(Prepare(new ItemGuidBlockPlan(size)))));
+
     /// <summary>Compatibility reads and online backup only. Runtime writes must enter DbWriter.</summary>
     internal SqliteConnection Open([System.Runtime.CompilerServices.CallerMemberName] string source = "read")
     {
@@ -311,7 +337,7 @@ public sealed partial class AccountStore : IDisposable
         return result;
     }
     internal async Task<object?[]> WriteFamilyEconomyAsync(DbPlan plan, EconomyMutation mutation, int expectedIds,
-        int expectedChildren)
+        int expectedChildren, FieldCheckpointItemPlan? checkpointRows = null)
     {
         plan = Prepare(plan);
         if (_loop?.IsOnLoop == true && _loop.Owners is { } owners)
@@ -339,7 +365,7 @@ public sealed partial class AccountStore : IDisposable
                 if (BeforeEconomyResolveForTest is { } beforeResolve)
                     await beforeResolve(mutation.OperationId);
                 resolved = await ReadAsync<object?[]?>(new EconomyReceiptResolveReadPlan(mutation, expectedIds,
-                    expectedChildren));
+                    expectedChildren, checkpointRows));
             }
             catch (EconomyOperationConflictException) { throw; }
             catch (Exception readError)
@@ -494,6 +520,7 @@ public sealed partial class AccountStore : IDisposable
     private DbPlan Prepare(DbPlan plan)
     {
         plan.ResolveRoleWrites(this);
+        RequireFieldGainsWritten(plan);
         FlushStagedFor(plan);
         ObserveBotWrite(plan);
         var roles = plan.RolePins.Concat(plan.RoleWrites.Select(key => key.RoleId)).Distinct().ToArray();
