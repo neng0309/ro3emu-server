@@ -106,22 +106,21 @@ public sealed class CoreMessages(
         routes.Map<FinishPYDTaskReq>(TaskService.TaskFinishPyd, "tasks", RouteAdmission.Role, tasks.FinishPydAsync);
         routes.Map<SelectTaskQuestBranchReq>(TaskService.TaskSelectQuestBranch, "tasks", RouteAdmission.Role, tasks.SelectBranchAsync);
         routes.Map<LuckyTurnReq>(TaskService.TaskLuckyTurn, "tasks", RouteAdmission.Role, tasks.LuckyTurnAsync);
-        routes.Map<TaskTrackTeleportReq>(TaskService.TaskTrackTeleport, "tasks", RouteAdmission.Default, tasks.TrackTeleportAsync);
+        routes.Map<TaskTrackTeleportReq>(TaskService.TaskTrackTeleport, "tasks", RouteAdmission.Economic,
+            (session, req) => SceneLeaveAdmission.RunAsync(session, "dispatcher/30016", () => tasks.TrackTeleportAsync(session, req)));
         routes.Map<ClientNpcInteractReq>(SceneService.ClientNpcInteract, "tasks", RouteAdmission.Role, tasks.OnDialogAsync);
         routes.Map<ClientEnterAreaReq>(SceneService.ClientEnterArea, "tasks", RouteAdmission.Economic, EnterAreaAsync);
         routes.Map<TriggerTaskEventReq>(TaskService.TriggerTaskEvent, "tasks", RouteAdmission.Role, tasks.OnClientInteractAsync);
-        routes.Map<PlotActingEndReq>(TaskService.PlotActingEnd, "tasks", RouteAdmission.Default, async (session, plotEnd) =>
-        {
-            await tasks.OnPlotEndAsync(session, plotEnd);
-            await dungeons.PlotEndedAsync(session, plotEnd.PlotId); // a scripted scene's story
-        });
-        routes.Map<PlotActingTriggerReq>(DungeonService.PlotSceneEvent, "tasks", RouteAdmission.Default,
-            (session, req) => dungeons.PlotEndedAsync(session, req.PlotId));
+        routes.Map<PlotActingEndReq>(TaskService.PlotActingEnd, "tasks", RouteAdmission.Economic,
+            (session, plotEnd) => PlotEndAsync(session, TaskService.PlotActingEnd, plotEnd.PlotId,
+                () => tasks.OnPlotEndAsync(session, plotEnd)));
+        routes.Map<PlotActingTriggerReq>(DungeonService.PlotSceneEvent, "tasks", RouteAdmission.Economic,
+            (session, req) => PlotEndAsync(session, DungeonService.PlotSceneEvent, req.PlotId, () => Task.CompletedTask));
         routes.Map(SceneService.DialogueActionTrigger, "handler", RouteAdmission.Runtime, _ => { },
             runtimeOrigin: IgnoredReport);
         routes.Map(TaskService.ExitCutSceneState, "tasks", RouteAdmission.Role, tasks.ExitCutSceneAsync);
         routes.Map<TaskTrackReq>(TaskService.TaskTrack, "tasks", RouteAdmission.Role, tasks.TrackAsync);
-        routes.Map(TaskService.GoodsStack, "tasks", RouteAdmission.Default, tasks.GoodsStackAsync);
+        routes.Map(TaskService.GoodsStack, "tasks", RouteAdmission.Role, tasks.GoodsStackAsync);
         routes.Map<TaskFollowReq>(TaskService.TaskFollow, "tasks", RouteAdmission.Role, tasks.FollowAsync);
         routes.Map<TaskAcceptReq>(TaskService.TaskAccept, "tasks", RouteAdmission.Role, tasks.AcceptAsync);
         routes.Map<TaskDeliveryReq>(TaskService.TaskDelivery, "tasks", RouteAdmission.Role, tasks.DeliverAsync);
@@ -152,6 +151,33 @@ public sealed class CoreMessages(
                 () => EnterAreaCoreAsync(session, area));
     }
 
+    /// <summary>
+    /// 84011 and 84012. A story's end outside a scripted scene step only advances this role's quests, so it takes the
+    /// role's admission. A step waiting for its story may finish the step for the whole room (teleport, next step,
+    /// settlement), so then quest progress and the step run together under the realm. As for 31209 the test runs again
+    /// under the role admission: a queued operation can start a step meanwhile.
+    /// </summary>
+    private async Task PlotEndAsync(GameSession session, uint msgId, long plotId, Func<Task> quests)
+    {
+        async Task CoreAsync()
+        {
+            await quests();
+            await dungeons.PlotEndedAsync(session, plotId); // a scripted scene's story
+        }
+        if (session.Owners is not { } owners) { await CoreAsync(); return; }
+        if (session.Role is not { } role) return;
+        string origin = $"dispatcher/{msgId}";
+        bool handled = false;
+        if (!dungeons.AwaitsPlot(session))
+            await owners.RunSessionAsync(origin, [Ownership.ReservationKey.Role(role.Id)], session, async () =>
+            {
+                if (dungeons.AwaitsPlot(session)) return;
+                handled = true;
+                await quests();
+            });
+        if (!handled) await owners.RunSessionAsync(origin, [Ownership.ReservationKey.Realm], session, CoreAsync);
+    }
+
     private async Task EnterAreaCoreAsync(GameSession session, ClientEnterAreaReq area)
     {
         await tasks.OnAreaAsync(session, area);
@@ -161,28 +187,28 @@ public sealed class CoreMessages(
 
     private void MapStubs(MessageRoutes routes)
     {
-        routes.Map(GuildChallengeService.Notify, "handler", RouteAdmission.Default, _ => { });
-        routes.Map(WorldCoreService.TeleportObject, "handler", RouteAdmission.Default, (session, msgId, _) =>
+        routes.Map(GuildChallengeService.Notify, "handler", RouteAdmission.Role, _ => { });
+        routes.Map(WorldCoreService.TeleportObject, "handler", RouteAdmission.Role, (session, msgId, _) =>
         {
             if (scene.MovesOnSurface(session.SceneEntry)) return Task.CompletedTask;
             return WorldCoreService.ErrorAsync(session, msgId, ErrorCodes.Parameter);
         });
         routes.Map(LifeJobService.CheckCollect, "handler", RouteAdmission.Role,
             session => session.SendGameAsync(LifeJobService.CheckCollect, new CheckCanCollectNtf { Result = ErrorCodes.Parameter }));
-        routes.Map(DungeonService.Result, "handler", RouteAdmission.Default, _ => { });
-        routes.Map(DungeonService.ResultNotify, "handler", RouteAdmission.Default, _ => { });
-        routes.Map(DungeonService.Event, "handler", RouteAdmission.Default, _ => { });
-        routes.Map(DungeonService.AwardNotify, "handler", RouteAdmission.Default, _ => { });
+        routes.Map(DungeonService.Result, "handler", RouteAdmission.Role, _ => { });
+        routes.Map(DungeonService.ResultNotify, "handler", RouteAdmission.Role, _ => { });
+        routes.Map(DungeonService.Event, "handler", RouteAdmission.Role, _ => { });
+        routes.Map(DungeonService.AwardNotify, "handler", RouteAdmission.Role, _ => { });
         routes.Map(TowerService.Sweep, "handler", RouteAdmission.Role,
             session => session.SendGameAsync(TowerService.Sweep, new ClimTowerSweepRes { Result = ErrorCodes.FeatureUnavailable }));
         routes.Map(TowerService.End, "handler", RouteAdmission.Role, _ => { });
-        routes.Map<WildAfkSaveChargeReq>(WildAfkService.SaveCharge, "handler", RouteAdmission.Default, (session, req) =>
+        routes.Map<WildAfkSaveChargeReq>(WildAfkService.SaveCharge, "handler", RouteAdmission.Role, (session, req) =>
         {
             if (session.Activities.WildAfk is { } state) state.PowerSaving = req.IsSaveCharge;
         });
-        routes.Map(WildAfkService.OfflineReward, "handler", RouteAdmission.Default,
+        routes.Map(WildAfkService.OfflineReward, "handler", RouteAdmission.Role,
             session => session.SendGameAsync(WildAfkService.OfflineReward, new ReceiveOfflineRewardRsp { Result = ErrorCodes.AfkNoSummary }));
-        routes.Map(WildAfkService.DungeonStart, "handler", RouteAdmission.Default,
+        routes.Map(WildAfkService.DungeonStart, "handler", RouteAdmission.Role,
             session => session.SendGameAsync(WildAfkService.DungeonStart, new AfkDungeonStartRsp { Result = ErrorCodes.FeatureUnavailable }));
         routes.Map<QueryEquipRankReq>(EquipGetRank, "handler", RouteAdmission.Role, async (session, rank) =>
         {
@@ -192,7 +218,7 @@ public sealed class CoreMessages(
                 Rank = await ranks.EquipRankAsync(rank.Rankid, rank.Itemuid)
             });
         });
-        routes.Map(AuctionService.Sync, "handler", RouteAdmission.Default, _ => { });
+        routes.Map(AuctionService.Sync, "handler", RouteAdmission.Role, _ => { });
         routes.Map(AuctionService.Changed, "handler", RouteAdmission.Economic, _ => { });
         routes.Map(AuctionService.DungeonDone, "handler", RouteAdmission.Economic, _ => { });
         routes.Map(AuctionService.DungeonChanged, "handler", RouteAdmission.Economic, _ => { });
