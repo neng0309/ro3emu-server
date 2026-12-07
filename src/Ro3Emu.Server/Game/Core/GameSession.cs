@@ -198,6 +198,12 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     /// </summary>
     internal int? HandoverShard { get; set; }
 
+    /// <summary>
+    /// Stage E1.4: the loop of the map the role is arriving on while the scene entry prepares it there (the scene fields,
+    /// the map's monsters, PlayerEntering, 70010), a login's first scene included (the role is still loading then).
+    /// </summary>
+    internal int? ArrivalShard { get; set; }
+
     /// <summary>One outstanding 70010/30005 handoff. Generation fences continuations; the wire has no nonce.</summary>
     public long SceneGeneration { get; set; }
     public SceneHandoff? Handoff { get; set; }
@@ -306,7 +312,11 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
         set
         {
             _sceneLoading = value;
-            if (value) WorldState.SelfPending = true;
+            if (value)
+            {
+                WorldState.SelfPending = true;
+                Carry = null;
+            }
         }
     }
 
@@ -333,6 +343,15 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
         WorldState.PreviousPosition = start.Clone();
         Position = end.Clone();
         Carry = new SkillCarry(start.Clone(), end.Clone(), nowMs, nowMs + Math.Max(1, moveMs));
+    }
+
+    internal void ClearCarry() => Carry = null;
+
+    /// <summary>Drops <see cref="Carry"/> when a relocation supersedes its landing, while keeping late-walk protection
+    /// for a walk-check snap that merely reaffirms the skill's landing point.</summary>
+    internal void ClearCarryIfSuperseded(Romsg.Vec3 destination, float tolerance)
+    {
+        if (Carry is { } carry && !carry.AtEnd(destination, tolerance)) Carry = null;
     }
 
     /// <summary>The game message budgets of this connection (GameMessageHandler.WithinRate).</summary>

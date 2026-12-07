@@ -19,6 +19,8 @@ namespace Ro3Emu.Server.Game;
 /// <item>A map's tick runs on its map's shard.</item>
 /// <item>A client request runs on its session's shard; posts and timers it starts carry that shard
 /// (<see cref="GameLoop.Post"/>, <see cref="GameLoop.Schedule"/>), awaits carry it as an async local.</item>
+/// <item>Work that holds the Realm key may touch any loop's state: after the split Realm stops every map loop while it
+/// runs (E-design §3), so its touches are counted apart (underRealm), not as violations.</item>
 /// </list>
 /// </summary>
 public sealed class LoopShards
@@ -33,7 +35,7 @@ public sealed class LoopShards
     private readonly int[] _mapsPerShard;
     private readonly Dictionary<string, long> _byOrigin = [];
     private readonly Dictionary<string, long> _bySite = [];
-    private long _touches, _violations;
+    private long _touches, _violations, _underRealm;
 
     public LoopShards(GameLoop loop, IOptions<ServerOptions> options)
     {
@@ -79,11 +81,11 @@ public sealed class LoopShards
     /// <summary>
     /// The loop that would own the session: its map's once the role is attached to a scene. A role still loading
     /// (role select sets the saved scene before the scene entry picks the line) and a scene that broke and waits for a
-    /// reconnect are the world's; a map switch in flight (a handoff) keeps the map's, and a role being handed over keeps
-    /// the loop its handover began on.
+    /// reconnect are the world's; a map switch in flight (a handoff) keeps the map's, a role arriving on a map (a login's
+    /// first scene included) is the loop of that map, and a role being handed over keeps the loop its handover began on.
     /// </summary>
     public int ShardOf(GameSession session) =>
-        !Enabled ? World : session.HandoverShard is { } handover ? handover
+        !Enabled ? World : session.HandoverShard is { } handover ? handover : session.ArrivalShard is { } arrival ? arrival
         : session.Role == null || session.SceneEntry == 0
             || session.Owner?.State == Ownership.RoleOwnerState.Loading
             || session.SceneLoading && session.Handoff == null
@@ -97,6 +99,13 @@ public sealed class LoopShards
     {
         _current.Value = shard;
         await work();
+    }
+
+    /// <summary>Runs <paramref name="work"/> (and everything it awaits) on <paramref name="shard"/>.</summary>
+    public async Task<T> RunAsync<T>(int shard, Func<Task<T>> work)
+    {
+        _current.Value = shard;
+        return await work();
     }
 
     /// <summary>Synchronous work (a map's tick) on <paramref name="shard"/> until the scope is disposed.</summary>
@@ -167,6 +176,9 @@ public sealed class LoopShards
         int current = Current;
         Interlocked.Increment(ref _touches);
         if (owner == current) return;
+        // Only the world's loop may hold Realm after the split, and only while the scope lasts.
+        if (current == World && _loop.CurrentWork?.Ownership is { RealmAdmittedAt: not 0, Active: true })
+        { Interlocked.Increment(ref _underRealm); return; }
         long n = Interlocked.Increment(ref _violations);
         string origin = $"{kind} {Label(current)}->{Label(owner)} {Origin()}";
         string? site = n % StackSampleEvery == 1 ? $"{kind} {Site()}" : null;
@@ -223,7 +235,7 @@ public sealed class LoopShards
             return new
             {
                 enabled = Enabled, mapLoops = MapLoops, touches = Interlocked.Read(ref _touches),
-                violations = Interlocked.Read(ref _violations),
+                violations = Interlocked.Read(ref _violations), underRealm = Interlocked.Read(ref _underRealm),
                 mapsPerShard = _mapsPerShard.Skip(1).ToArray(), sampleEvery = StackSampleEvery,
                 byOrigin = _byOrigin.OrderByDescending(x => x.Value).Take(top).ToDictionary(x => x.Key, x => x.Value),
                 bySite = _bySite.OrderByDescending(x => x.Value).Take(top).ToDictionary(x => x.Key, x => x.Value),
@@ -236,6 +248,7 @@ public sealed class LoopShards
         {
             Interlocked.Exchange(ref _touches, 0);
             Interlocked.Exchange(ref _violations, 0);
+            Interlocked.Exchange(ref _underRealm, 0);
             _byOrigin.Clear();
             _bySite.Clear();
         }

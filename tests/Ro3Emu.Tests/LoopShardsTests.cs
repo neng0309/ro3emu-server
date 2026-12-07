@@ -297,7 +297,7 @@ public sealed class LoopShardsTests
         var snapshot = Snapshot(shards);
         Assert.True(snapshot.GetProperty("touches").GetInt64() > 0);
         Assert.Equal(0, snapshot.GetProperty("violations").GetInt64());
-        // A realm-scoped session deadline runs on the world's loop (its check of the session counts as a crossing).
+        // A realm-scoped session deadline runs on the world's loop (its check of the session counts under Realm).
         await loop.InvokeAsync(() => shards.RunAsync(own, () =>
         {
             deadlines.Set(session, "r", due, (_, _, _, _) => { onRealm.TrySetResult(shards.Current); return Task.CompletedTask; },
@@ -654,8 +654,97 @@ public sealed class LoopShardsTests
         // Every step ran on Alice's map loop, after the scene step had taken her off the map too.
         Assert.All(phases, p => Assert.Equal(map, p.Shard));
         Assert.Equal(LoopShards.World, await server.OnLoopAsync(() => Task.FromResult(shards.ShardOf(a))));
-        // What is left is the guild's: the cleanup admits the guild catalog's key for every role (stage E1.5).
-        Assert.All(Snapshot(shards).GetProperty("byOrigin").EnumerateObject(), o => Assert.StartsWith("reserve-world M->W", o.Name));
+        // A role without a guild takes no guild key (the world's) in its cleanup either.
+        Assert.Equal(0, Snapshot(shards).GetProperty("violations").GetInt64());
+    }
+
+    [Fact]
+    public async Task ARoleHandedOverWhileItsFirstSceneIsPreparedStaysTheWorlds()
+    {
+        await using var server = await TestServer.StartSyntheticAsync(o => o.Loops.MapLoops = 2, TestServer.CreateFakeClock());
+        var shards = server.Service<LoopShards>();
+        var handover = server.Service<Ro3Emu.Server.Game.Ownership.RoleHandover>();
+        var sessions = server.Service<SessionRegistry>();
+        GameSession? alice = null;
+        int? arrival = null, pinned = null;
+        var phases = new List<int>();
+        handover.PhaseForTest = (_, s) => { if (ReferenceEquals(s, alice)) phases.Add(shards.Current); };
+        // A drop while the login's first scene is prepared on the map's loop: the role select, still loading, unwinds on
+        // the world's loop, so its handover runs there too.
+        server.Service<SceneService>().PlayerEntering.Subscribe(map =>
+        {
+            alice ??= sessions.All().First(s => s.Role?.Name == "Alice");
+            arrival = shards.Current;
+            using (shards.Enter(LoopShards.World)) _ = handover.Begin(alice);
+            pinned = alice.HandoverShard;
+            return Task.CompletedTask;
+        });
+        await Assert.ThrowsAnyAsync<Exception>(() => server.InWorldAsync("Alice"));
+        await server.UntilAsync(() => alice?.Owner == null && alice?.HandoverShard == null, "Alice's role handed over");
+
+        Assert.NotEqual(LoopShards.World, arrival);
+        Assert.Equal(LoopShards.World, pinned);
+        Assert.NotEmpty(phases);
+        Assert.All(phases, shard => Assert.Equal(LoopShards.World, shard));
+        Assert.Null(alice!.ArrivalShard);
+    }
+
+    [Fact]
+    public async Task AGuildlessRolePublishesItsSceneLoadWithoutTheGuildCatalogsKey()
+    {
+        await using var server = await TestServer.StartSyntheticAsync(o => o.Loops.MapLoops = 2, TestServer.CreateFakeClock());
+        var shards = server.Service<LoopShards>();
+        await server.OnLoopAsync(() => shards.Reset());
+
+        // The login's scene load runs on the map's loop and publishes the online state and the scene guild id there.
+        await using var alice = await server.InWorldAsync("Alice");
+        await server.UntilAsync(() => server.Session(alice).GuildOnlinePublished, "Alice's scene publication");
+
+        var origins = Snapshot(shards).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        // The scene loaded hooks still take their families' world keys (escort, territories: stage E1.5).
+        Assert.DoesNotContain(origins, o => o.Contains("scene online publication", StringComparison.Ordinal));
+    }
+
+    [ClientDataFact]
+    public async Task ALoginAndAMapChangePrepareTheArrivalOnTheLoopOfTheDestination()
+    {
+        await using var server = await TestServer.StartClientAsync(o => o.Loops.MapLoops = 2);
+        var shards = server.Service<LoopShards>();
+        var scenes = server.Service<SceneService>();
+        await server.OnLoopAsync(() => shards.Reset());
+        // The role select runs on the world's loop (the role loads there); its first scene's monsters, PlayerEntering
+        // and 70010 are prepared on the loop of that map.
+        await using var alice = await server.InWorldAsync("Alice");
+        var a = server.Session(alice);
+        // A warp from Alice's map's loop to a town of the other loop: the town is prepared on its own loop.
+        long away = await server.OnLoopAsync(() => Task.FromResult(OtherLoopsMap(shards, a.SceneEntry)));
+        await server.OnLoopAsync(() => shards.RunAsync(shards.ShardOf(a), async () => Assert.True(await scenes.EnterSceneAsync(a, away))));
+        await TestServer.NextAsync(alice, MsgId.SwitchSceneLine, Romsg.SwitchSceneLineResp.Parser, r => r.SceneEntry == away);
+        await alice.SendGameAsync(MsgId.SceneLoaded, new Romsg.SceneLoadedReq { SceneId = away });
+        await server.UntilAsync(() => !a.SceneLoading, "Alice in the town");
+
+        var origins = Snapshot(shards).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("W->M role select", StringComparison.Ordinal));
+        Assert.DoesNotContain(origins, o => o.Contains(" M->M ", StringComparison.Ordinal));
+        Assert.Null(a.ArrivalShard);
+    }
+
+    [ClientDataFact]
+    public async Task RoleWorkQueuedWhileTheRoleLoadsRunsOnItsMapsLoopOnceAdmitted()
+    {
+        await using var server = await TestServer.StartClientAsync(o => o.Loops.MapLoops = 2);
+        var shards = server.Service<LoopShards>();
+        await server.OnLoopAsync(() => shards.Reset());
+        // The role select (the world's loop) queues the role's activity refresh and its quest refreshes; they wait for
+        // the role's key, which the select holds until the role is attached to its map, and then run on that map's loop.
+        await using var alice = await server.InWorldAsync("Alice");
+        var a = server.Session(alice);
+        await server.UntilAsync(() => a.Activities.ActivitiesReady, "Alice's activities");
+        for (int i = 0; i < 5; i++) await server.OnLoopAsync(() => Task.CompletedTask);
+
+        var origins = Snapshot(shards).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("W->M activity reconciliation", StringComparison.Ordinal)
+            || o.Contains("W->M runtime/QueueRefresh", StringComparison.Ordinal) || o.Contains("W->M timer/", StringComparison.Ordinal));
     }
 
     /// <summary>A town on another loop than <paramref name="scene"/>'s.</summary>
@@ -664,6 +753,81 @@ public sealed class LoopShardsTests
         foreach (long candidate in (long[])[10100, 10200, 10300, 10400, 10500, 10600, 10700])
             if (candidate != scene && shards.ShardOf(candidate) != shards.ShardOf(scene)) return candidate;
         throw new InvalidOperationException("No town on another loop.");
+    }
+
+    [Fact]
+    public async Task AHeartbeatQueuesTheRealmsGuildMaintenanceOnTheWorldsLoop()
+    {
+        await using var server = await TestServer.StartSyntheticAsync(o => o.Loops.MapLoops = 2, TestServer.CreateFakeClock());
+        await using var alice = await server.InWorldAsync("Alice");
+        var shards = server.Service<LoopShards>();
+        int map = await server.OnLoopAsync(() => Task.FromResult(shards.ShardOf(server.Session(alice))));
+        Assert.NotEqual(LoopShards.World, map);
+        await server.OnLoopAsync(() => shards.Reset());
+
+        // A heartbeat's step on Alice's map loop starts the maintenance (every guild, the catalog, the market); the
+        // first heartbeat of a host always does.
+        var guilds = server.Service<GuildService>();
+        await server.OnLoopAsync(() => shards.RunAsync(map, guilds.ReconcileOnHeartbeatAsync));
+        await server.OnLoopAsync(() => Task.CompletedTask); // the maintenance was queued before this
+
+        var origins = Snapshot(shards).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("guild reconcile", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WorkUnderTheRealmKeyTouchesAnyLoopWithoutAViolation()
+    {
+        await using var server = await TestServer.StartSyntheticAsync(o => o.Loops.MapLoops = 2, TestServer.CreateFakeClock());
+        await using var alice = await server.InWorldAsync("Alice");
+        var shards = server.Service<LoopShards>();
+        var a = server.Session(alice);
+        Assert.NotEqual(LoopShards.World, await server.OnLoopAsync(() => Task.FromResult(shards.ShardOf(a))));
+        await server.OnLoopAsync(() => shards.Reset());
+
+        // The same message to Alice from the world's loop: a legacy timer holds Realm (every map loop stops for it after
+        // the split), a runtime post does not.
+        var legacy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await server.OnLoopAsync(() =>
+        {
+            server.Loop.PostLegacy(async () => { await a.SendGameAsync(MsgId.SelfInfoEndFrameNotify, new Romsg.SelfInfoEndFrameNotify()); legacy.SetResult(); }, "realm probe");
+            server.Loop.PostRuntime(async () => { await a.SendGameAsync(MsgId.SelfInfoEndFrameNotify, new Romsg.SelfInfoEndFrameNotify()); runtime.SetResult(); }, "runtime probe");
+            return Task.CompletedTask;
+        });
+        await Task.WhenAll(legacy.Task, runtime.Task).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var snapshot = Snapshot(shards);
+        Assert.Equal(1, snapshot.GetProperty("underRealm").GetInt64());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.Contains(origins, o => o.Contains("send W->M runtime/runtime probe", StringComparison.Ordinal));
+        Assert.DoesNotContain(origins, o => o.Contains("realm probe", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ASessionOnlyFanOutReachesEachRoleOnItsOwnLoop()
+    {
+        await using var server = await TestServer.StartSyntheticAsync(o => o.Loops.MapLoops = 2, TestServer.CreateFakeClock());
+        await using var alice = await server.InWorldAsync("Alice");
+        var shards = server.Service<LoopShards>();
+        var a = server.Session(alice);
+        int map = await server.OnLoopAsync(() => Task.FromResult(shards.ShardOf(a)));
+        Assert.NotEqual(LoopShards.World, map);
+        await server.OnLoopAsync(() => shards.Reset());
+
+        // A realm pass on the world's loop: the session-only step runs on Alice's map loop, the plain one where it began.
+        int fannedOn = -1, plainOn = -1;
+        await server.OnLoopAsync(() => shards.RunAsync(LoopShards.World, async () =>
+        {
+            await RoleFanout.EachOnSessionAsync([a], s => { fannedOn = shards.Current; return s.SendGameAsync(MsgId.SelfInfoEndFrameNotify, new Romsg.SelfInfoEndFrameNotify()); });
+            await RoleFanout.EachAsync([a], _ => { plainOn = shards.Current; return Task.CompletedTask; });
+            Assert.Equal(LoopShards.World, shards.Current);
+        }));
+        Assert.Equal(map, fannedOn);
+        Assert.Equal(LoopShards.World, plainOn);
+        Assert.True(Snapshot(shards).GetProperty("touches").GetInt64() > 0); // the message was counted
+        var origins = Snapshot(shards).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.StartsWith("send W->M", StringComparison.Ordinal));
     }
 
     [Fact]
