@@ -17,7 +17,7 @@ public sealed partial class TimedBattleService
     /// commit, and at login (the role select reserves the pending rows, <see cref="LoginKeysAsync"/>).</summary>
     internal static class Obligations
     {
-        internal static ReservationKey Key(string source) => RoleObligations<TimedBattleObligationRow>.Key(source);
+        internal static ReservationKey Key(string source, long role) => RoleObligations<TimedBattleObligationRow>.Key(source, role);
         internal static DbPlan CreatePlan(IEnumerable<TimedBattleObligationRow> rows) =>
             RoleObligations<TimedBattleObligationRow>.CreatePlan(rows);
         internal static DbPlan DeliverPlan(TimedBattleObligationRow row) => RoleObligations<TimedBattleObligationRow>.DeliverPlan(row);
@@ -36,10 +36,11 @@ public sealed partial class TimedBattleService
 
     /// <summary>Freeze every admitted result and its payment before any participant sees terminal success.</summary>
     private static ReservationKey[] SettlementKeys(Match match, long matchId) =>
-        [.. new[] { ReservationKey.Entity("timed_match", matchId.ToString(CultureInfo.InvariantCulture)) }
+        [.. new[] { match.Room?.Id == matchId ? MatchReservation(match)
+                : ReservationKey.Entity("timed_match", matchId.ToString(CultureInfo.InvariantCulture)) }
             .Concat(match.Participants.Values.Select(participant => ReservationKey.Role(participant.Id)))
             .Concat(match.Participants.Values.Select(participant => Obligations.Key(
-                $"timed_battle/{matchId}/{participant.Id}"))).Distinct()];
+                $"timed_battle/{matchId}/{participant.Id}", participant.Id))).Distinct()];
 
     private async Task SettleMatchCoreAsync(Match match)
     {
@@ -314,11 +315,13 @@ public sealed partial class TimedBattleService
             var item = recipients[player];
             try
             {
-                var keys = new[] { ReservationKey.Role(item.Obligation.RoleId), Obligations.Key(item.Obligation.SourceKey) };
+                var keys = new[] { ReservationKey.Role(item.Obligation.RoleId), Obligations.Key(item.Obligation.SourceKey, item.Obligation.RoleId) };
+                // On the recipient's loop, taken again once admitted: one that gave up may still be leaving the room for
+                // another map while the delivery waits for its role (stage E1.4).
                 if (_loop.Owners is { } owners)
-                    await owners.RunSessionAsync("timed battle recipient", keys, item.Player,
-                        () => DeliverOneAsync(item.Player, item.Obligation));
-                else await DeliverOneAsync(item.Player, item.Obligation);
+                    await _loop.OnSessionAsync(item.Player, () => owners.RunSessionAsync("timed battle recipient", keys, item.Player,
+                        () => _loop.OnSessionAsync(item.Player, () => DeliverOneAsync(item.Player, item.Obligation))));
+                else await _loop.OnSessionAsync(item.Player, () => DeliverOneAsync(item.Player, item.Obligation));
             }
             catch (OperationCanceledException) { throw; /* Login delivers the frozen obligation. */ }
             catch (Exception error) { _log.LogError(error, "Timed battle delivery deferred for role {Role}", item.Obligation.RoleId); }
@@ -335,8 +338,13 @@ public sealed partial class TimedBattleService
             { _log.LogWarning(error, "Timed battle room leave failed for role {Role}", match.Participants[player].Id); }
             finally
             {
-                player.Instances.EventFaction = 0;
-                _active.Remove(player);
+                // The player left the room: its session is its new map's (stage E1.4).
+                await _loop.OnSessionAsync(player, () =>
+                {
+                    player.Instances.EventFaction = 0;
+                    _active.Remove(player);
+                    return Task.CompletedTask;
+                });
                 // A player in a handover may refuse the stat refresh; that must not keep the match open.
                 if (match.Chicken != null)
                     try { await ChickenDetachAsync(match, player); }
@@ -355,7 +363,7 @@ public sealed partial class TimedBattleService
         foreach (var obligation in pending)
         {
             if (session.Role?.Id != roleId) throw new OperationCanceledException("Timed battle recipient changed role.");
-            var keys = new[] { ReservationKey.Role(obligation.RoleId), Obligations.Key(obligation.SourceKey) };
+            var keys = new[] { ReservationKey.Role(obligation.RoleId), Obligations.Key(obligation.SourceKey, obligation.RoleId) };
             if (_loop.Owners is { } owners)
                 await owners.RunSessionAsync("timed battle delivery", keys, session,
                     () => DeliverOneAsync(session, obligation));

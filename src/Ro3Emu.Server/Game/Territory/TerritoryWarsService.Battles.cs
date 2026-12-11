@@ -107,11 +107,31 @@ public sealed partial class TerritoryWarsService
     internal TerritoryWarsClock.Stage? WarStage(int round) => _clock.RoundStage(round, round == 1 ? 6 : round == 2 ? 10 : 14);
     private IEnumerable<int> BattleZones(int round) => Zones.Where(z => GameData.Int(z, "_iType") == (round == 1 ? 3 : round == 2 ? 2 : 1)).Select(z => (int)Id(z));
 
-    /// <summary>30400 is the shared dungeon ingress; all qualification and scene selection are server derived.</summary>
-    public async Task<bool> EnterAsync(GameSession s, EnterDungeonReq req)
+    /// <summary>30400 is the shared dungeon ingress; all qualification and scene selection are server derived. A
+    /// territory battle's entry takes the territories' keys: on the world's loop (OnWorldRequestAsync).</summary>
+    public Task<bool> EnterAsync(GameSession s, EnterDungeonReq req)
     {
         var row = Zones.FirstOrDefault(z => GameData.Int(z, "_iDungeonID") == req.SceneEntry);
-        if (row.ValueKind == JsonValueKind.Undefined && req.Param?.Territory == null) return false;
+        if (row.ValueKind == JsonValueKind.Undefined && req.Param?.Territory == null) return Task.FromResult(false);
+        return _loop.OnWorldRequestAsync(() => EnterCoreAsync(s, req, row));
+    }
+    /// <summary>The scene switch into a battle room and the player's state around it are the player's loop's: from the
+    /// world's loop (an entry's keys held there) they run on the player's own. <paramref name="after"/> gets whether
+    /// the player entered, also when the switch threw.</summary>
+    internal async Task<bool> EnterRoomAsync(GameSession s, InstanceService.Room room, Action? before = null,
+        Action<bool>? after = null)
+    {
+        bool entered = false;
+        await _loop.OnSessionAsync(s, async () =>
+        {
+            before?.Invoke();
+            try { entered = await _instances.EnterAsync(room, s, 0); }
+            finally { after?.Invoke(entered); }
+        });
+        return entered;
+    }
+    private async Task<bool> EnterCoreAsync(GameSession s, EnterDungeonReq req, JsonElement row)
+    {
         using var reservation = await EnterGateAsync("territory/battle entry", s);
         using var stagedTerritoryState = StageState();
         try
@@ -279,7 +299,12 @@ public sealed partial class TerritoryWarsService
         try
         {
             if (reply) await Send(s, 30400, new EnterDungeonRsp());
-            entered = await _instances.EnterAsync(battle!.Room, s, 0);
+            entered = await EnterRoomAsync(s, battle!.Room, after: ok =>
+            {
+                if (!ok || s.Role?.Id != roleId || !ReferenceEquals(s.Attachment, attachment)) return;
+                s.Instances.TerritoryBattle = battle;
+                s.Instances.TerritoryWars = stagedRole;
+            });
         }
         catch
         {
@@ -294,11 +319,14 @@ public sealed partial class TerritoryWarsService
             return;
         }
         if (s.Role?.Id != roleId || !ReferenceEquals(s.Attachment, attachment)) return;
-        s.Instances.TerritoryBattle = battle;
-        s.Instances.TerritoryWars = stagedRole;
-        await SpawnObjectivesAsync(battle);
-        await SpawnScenePointsAsync(battle);
-        await SendCountsAsync(battle);
+        // The objectives and points are the room map's (a closed room has dropped its map: never place it again).
+        if (!battle.Room.Closed)
+            await _loop.OnMapAsync(battle.Room.WorldScene, async () =>
+            {
+                await SpawnObjectivesAsync(battle);
+                await SpawnScenePointsAsync(battle);
+                await SendCountsAsync(battle);
+            });
     }
     private async Task SpawnObjectivesAsync(Battle b)
     {
@@ -439,7 +467,7 @@ public sealed partial class TerritoryWarsService
                 GuildId = guild,
                 PlayerCount = b.Room.ActiveMembers.Count(m => m.Session.Instances.TerritoryBattle == b && Own(m.Session)?.Id == guild)
             };
-            await RoleFanout.EachAsync(b.Room.ActiveMembers.Select(m => m.Session), s => Send(s, 83094, msg));
+            await RoleFanout.EachOnSessionAsync(b.Room.ActiveMembers.Select(m => m.Session), s => Send(s, 83094, msg));
         }
     }
     private Task SendMarkersAsync(GameSession s)
@@ -627,7 +655,7 @@ public sealed partial class TerritoryWarsService
         foreach (var (key, r) in state.Battles.ToArray())
         {
             _battles.TryGetValue(key, out var b);
-            if (b is { Room.Closed: false }) await RoleFanout.EachAsync(b.Room.ActiveMembers.Select(m => m.Session), GuildTechSync);
+            if (b is { Room.Closed: false }) await RoleFanout.EachOnSessionAsync(b.Room.ActiveMembers.Select(m => m.Session), GuildTechSync);
             if (r.Settled)
             {
                 if (b != null && _clock.Now >= r.End + (Data.Config.GvgConstants.Of(_data).GVGEndAutoLeaveTime ?? 5))
@@ -739,8 +767,11 @@ public sealed partial class TerritoryWarsService
             var r = LoadRole(s.Role!.Id);
             if (r.Fatigue == 0 || _clock.Now < r.LastFatigue + Math.Max(1, (Data.Config.PublicParams.Of(_data).TerritoryFatigueBuffPileDelTime ?? 1000) / 1000)) return;
             r.Fatigue = Math.Max(0, r.Fatigue - (int)(Data.Config.PublicParams.Of(_data).TerritoryFatigueBuffPileDelStacks ?? 20));
-            r.LastFatigue = _clock.Now; await SaveRoleAsync(s.Role.Id, r); s.Instances.TerritoryWars = r;
-            await RemoveBuffAsync(s, (int)(Data.Config.PublicParams.Of(_data).TerritoryFatigueBuffId ?? 4920001)); await SyncSiegeAsync(s);
+            r.LastFatigue = _clock.Now; await SaveRoleAsync(s.Role.Id, r);
+            await _loop.OnSessionAsync(s, async () => // SyncSiegeAsync sets the session's committed role
+            {
+                await RemoveBuffAsync(s, (int)(Data.Config.PublicParams.Of(_data).TerritoryFatigueBuffId ?? 4920001)); await SyncSiegeAsync(s, r);
+            });
         });
     }
 

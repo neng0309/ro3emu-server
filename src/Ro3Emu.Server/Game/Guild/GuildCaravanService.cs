@@ -132,6 +132,13 @@ public sealed partial class GuildCaravanService(GameData data, GuildStore guilds
         public void Dispose() { characterGate?.Release(); gate.Release(); owner.Dispose(); }
     }
 
+    private async Task<LegacyOwnerScope?> EnterAsync(string origin, params ReservationKey[] keys) =>
+        _loop.Owners is { } owners ? await owners.EnterAsync(origin, keys) : null;
+
+    /// <summary>A caravan is its guild's (stage E1.5, Q167): a member's request runs on the world's loop, which reserves
+    /// the guild, its members' roles and the caravan rows there (<see cref="GameLoop.OnWorldRequestAsync"/>).</summary>
+    internal Task OnWorldAsync(Func<Task> work) => _loop.OnWorldRequestAsync(work);
+
     // The member set can change while an intent waits. Admit the guild gate and all role/entity
     // reservations together, then restage before reading or changing any order.
     private Task<GuildGateScope> EnterWithGuildGateAsync(string origin, long guildId,
@@ -480,7 +487,8 @@ public sealed partial class GuildCaravanService(GameData data, GuildStore guilds
             await _roles.CommitAsync(transaction, "guild-caravan/projection");
         }
         s.Guild = next;
-        await CharacterService.SyncAsync(s, GuildService.GuildSync, next);
+        // The member's sync versions are its loop's: from the world's loop it goes out with the request's notices.
+        await _guildService.OnMemberAsync(s, () => CharacterService.SyncAsync(s, GuildService.GuildSync, next));
     }
 
     private async Task ShowCoreAsync(GameSession s, State state, int result = 0)
@@ -512,12 +520,12 @@ public sealed partial class GuildCaravanService(GameData data, GuildStore guilds
         }
     }
 
-    private async Task RefreshDepartureTasksAsync(GameSession s)
+    // The member's tasks are its loop's (from the world's loop the refresh runs there; its sends join the request's).
+    private Task RefreshDepartureTasksAsync(GameSession s) => _loop.OnSessionAsync(s, async () =>
     {
-        using var scope = _loop.Owners is { } owners
-            ? await owners.EnterAsync("guild-caravan/depart-task-refresh", ReservationKey.Role(s.Role!.Id)) : null;
+        using var scope = await EnterAsync("guild-caravan/depart-task-refresh", ReservationKey.Role(s.Role!.Id));
         await _tasks.RefreshAsync(s);
-    }
+    });
 
     public async Task LoginAsync(GameSession s)
     {
@@ -908,8 +916,7 @@ public sealed partial class GuildCaravanService(GameData data, GuildStore guilds
             if (committedOwn != null && committedTarget != null)
             {
                 // Notifications may persist role guild-info, so use a new short realm scope.
-                using (var noticeScope = _loop.Owners is { } noticeOwners
-                    ? await noticeOwners.EnterAsync("guild-caravan/help-notice", [Ownership.ReservationKey.Realm]) : null)
+                using (var noticeScope = await EnterAsync("guild-caravan/help-notice", Ownership.ReservationKey.Realm))
                 {
                     if (refreshResources) await _guildService.RefreshCaravanResourcesAsync(guild.Id);
                     if (ReferenceEquals(s.Role, helperRole) && ReferenceEquals(s.Attachment, helperAttachment)
@@ -1010,9 +1017,7 @@ public sealed partial class GuildCaravanService(GameData data, GuildStore guilds
                 || online.Owner?.LifecycleEpoch != recipientEpoch
                 || !_sessions.All().Any(x => ReferenceEquals(x, online))
                 || Guild(online)?.Id != guildId) return;
-            using var noticeScope = _loop.Owners is { } recipientOwners
-                ? await recipientOwners.EnterAsync("guild-caravan/recipient-notice",
-                    [Ownership.ReservationKey.Role(recipientId)]) : null;
+            using var noticeScope = await EnterAsync("guild-caravan/recipient-notice", Ownership.ReservationKey.Role(recipientId));
             if (ReferenceEquals(online.Role, recipientRole)
                 && ReferenceEquals(online.Attachment, recipientAttachment)
                 && ReferenceEquals(online.Owner, recipientOwner)
@@ -1061,28 +1066,35 @@ public sealed partial class GuildCaravanService(GameData data, GuildStore guilds
                         if (group == 0) resp.Result = ErrorCodes.Unknown;
                         else
                         {
-                            GetRewardNotify? reward;
-                            using (var taskGate = await TaskService.LockTasksAsync(s))
+                            GetRewardNotify? reward = null;
+                            // The member's task gate and staged tasks are its loop's; the guild's keys stay held.
+                            await _loop.OnSessionAsync(s, async () =>
                             {
-                                var staged = _tasks.StageCaravanDeparture(s);
-                                reward = await ExchangeAwardAsync(s, state, group, guild.Id, [], next =>
+                                using (var taskGate = await TaskService.LockTasksAsync(s))
                                 {
-                                    next.CurRound++;
-                                    // (inferred) IsAwardGot marks exhaustion of all daily departures,
-                                    // while the active order can still depart with five through eight loaded slots.
-                                    next.IsAwardGot = next.CurRound >= (Data.Config.GuildSettings.Of(_data).GuildTransportRoundNum ?? 5);
-                                    next.Skus.Clear();
-                                }, tx =>
-                                {
-                                    tx.Add(new CaravanVersionPlan(guild.Id, state.Day));
-                                    if (staged != null) tx.RoleBlob(s.Role!.Id, "tasks", staged.ToByteArray());
-                                }, stateLockHeld: operation.CharacterLocked,
-                                    sourceKey: $"guild-caravan:depart:{s.Role!.Id}:{state.Day}:{state.CurRound}");
-                                if (reward != null && staged != null) s.Tasks = staged;
-                            }
+                                    var staged = _tasks.StageCaravanDeparture(s);
+                                    reward = await ExchangeAwardAsync(s, state, group, guild.Id, [], next =>
+                                    {
+                                        next.CurRound++;
+                                        // (inferred) IsAwardGot marks exhaustion of all daily departures,
+                                        // while the active order can still depart with five through eight loaded slots.
+                                        next.IsAwardGot = next.CurRound >= (Data.Config.GuildSettings.Of(_data).GuildTransportRoundNum ?? 5);
+                                        next.Skus.Clear();
+                                    }, tx =>
+                                    {
+                                        tx.Add(new CaravanVersionPlan(guild.Id, state.Day));
+                                        if (staged != null) tx.RoleBlob(s.Role!.Id, "tasks", staged.ToByteArray());
+                                    }, stateLockHeld: operation.CharacterLocked, deferResourceRefresh: true,
+                                        sourceKey: $"guild-caravan:depart:{s.Role!.Id}:{state.Day}:{state.CurRound}");
+                                    if (reward != null && staged != null) s.Tasks = staged;
+                                }
+                            });
                             if (reward == null) resp.Result = ErrorCodes.Unknown;
                             else
                             {
+                                // The guild's funds and every member's view of them are the guild's: back on its loop.
+                                if (reward.Rewards.Any(item => item.ItemEntry is 102 or 104))
+                                    await _guildService.RefreshCaravanResourcesAsync(guild.Id);
                                 resp.AwardId = group; resp.Award = reward;
                                 if (!state.IsAwardGot) { state.Skus = Generate(s, state.Day, state.CurRound); await SaveAsync(s.Role!.Id, state); }
                                 await PublishAsync(s, state);

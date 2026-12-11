@@ -9,6 +9,7 @@ using Romsg;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Accounts.Persistence;
 using Ro3Emu.Server.Data;
+using static Ro3Emu.Server.Game.GuildViews;
 
 namespace Ro3Emu.Server.Game;
 
@@ -68,26 +69,6 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
     public const uint Prepay = GuildWartimeService.Prepay, BuildCannon = GuildWartimeService.BuildCannon,
         CancelPrepay = GuildWartimeService.CancelPrepay, VehicleUse = GuildWartimeService.VehicleUse;
     internal const int FirearmSlots = GuildWartimeService.FirearmSlots, VehicleSlots = GuildWartimeService.VehicleSlots;
-
-    /// <summary>The siege side of building a cannon (TerritoryWarsService.WarMachines).</summary>
-    public interface IWarMachineSite
-    {
-        /// <summary>0, or 530 (<see cref="ErrorCodes.GuildCannonPlace"/>) when the blueprint stands where the client
-        /// would refuse it.</summary>
-        int CheckPlace(GameSession builder, JsonElement cannon, Vec3 pos);
-        /// <summary>The builder's 32702: BuildingCannon with <paramref name="state"/>, Idle when null.</summary>
-        Task BuildStateAsync(GameSession builder, BuildCannonState? state);
-        /// <summary>The cannon raised for a builder still fighting there; its unit id, or 0.</summary>
-        Task<long> RaiseAsync(GameSession builder, JsonElement cannon, Vec3 pos, float face);
-        /// <summary>The vehicle NPC <paramref name="npcId"/> raised beside its owner still fighting there; its unit id, or 0.</summary>
-        Task<long> RaiseVehicleAsync(GameSession owner, int npcId);
-        /// <summary>A cannon or vehicle of a running siege still stands.</summary>
-        bool Standing(long machine);
-        /// <summary>Destroys a standing cannon or vehicle; whoever is on it gets off first.</summary>
-        Task RemoveAsync(long machine);
-        /// <summary>The repair zone of a repair item's GVG_S0_RepairArea skill at the member's feet; false if it could not stand.</summary>
-        Task<bool> RaiseRepairZoneAsync(GameSession user, int item, long skill);
-    }
 
     public Func<GameSession, int>? WarSideOf { get => Wartime.WarSideOf; set => Wartime.WarSideOf = value; }
     public IWarMachineSite? WarMachines { get => Wartime.WarMachines; set => Wartime.WarMachines = value; }
@@ -198,13 +179,18 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
         }
     }
 
-    private async Task OnlineChangedCoreAsync(GameSession session, bool online)
+    internal Task OnlineChangedCoreAsync(GameSession session, bool online) => session.Role is { } role
+        ? RosterOnlineAsync(role.Id, session.Progress?.Level, session.Progress?.Career, online) : Task.CompletedTask;
+
+    internal async Task RosterOnlineAsync(long roleId, int? atLevel, int? atCareer, bool online,
+        long guildId = 0, Ownership.AttachmentLease? leaving = null)
     {
-        // A replaced connection must not overwrite the currently active session's roster state.
-        if (!online && session.Role != null && Online(session.Role.Id) is { } current && current != session) return;
-        var guild = Own(session);
-        if (guild == null || !guild.Members.TryGetValue(session.Role!.Id, out var member)) return;
-        int level = session.Progress?.Level ?? member.Level, career = session.Progress?.Career ?? member.Career;
+        // Offline is published after the role's handover. A later login that already published itself online wins; one
+        // that has not (it may drop before its scene loads, publishing nothing) is corrected by its own scene load.
+        if (!online && Online(roleId) is { GuildOnlinePublished: true } current && !ReferenceEquals(current.Attachment, leaving)) return;
+        var guild = store.ForRole(roleId);
+        if (guild == null || guildId != 0 && guild.Id != guildId || !guild.Members.TryGetValue(roleId, out var member)) return;
+        int level = atLevel ?? member.Level, career = atCareer ?? member.Career;
         long offline = online ? -1 : NowSec();
         // Every scene load of an online member lands here (login, map change, dungeon entry) and holds the whole guild's
         // scope: write the roster only when it changes, not on each load of a member already shown online at that level.
@@ -228,7 +214,10 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
         MultiApplicationTime = prior.MultiApplicationTime,
     };
 
-    internal Task SyncRole(GameSession session)
+    /// <summary>The role's guild view and its sync versions are its own loop's, also from a command on the world's.</summary>
+    internal Task SyncRole(GameSession session) => loop.OnSessionAsync(session, () => SyncRoleHere(session));
+
+    private Task SyncRoleHere(GameSession session)
     {
         var info = session.Guild ?? new DBRoleGuildInfo();
         // Last week's chests expired with the week (UITips 17019); the client shows any key as received.
@@ -242,42 +231,12 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
         return CharacterService.SyncAsync(session, GuildSync, info);
     }
 
-    private static DBRoleGuildInfo RoleInfo(GuildStore.State guild, GuildStore.Member member, DBRoleGuildInfo? prior = null)
-    {
-        var leader = guild.Members.Values.Single(m => m.Official == GuildOfficial.Leader);
-        return new DBRoleGuildInfo
-        {
-            GuildId = guild.Id, GuildName = guild.Name, Official = member.Official, Status = guild.Status,
-            GuildIcon = Icon(guild), GuildLeaderId = leader.RoleId, GuildLeaderName = leader.Name,
-            GuildLeaderJob = leader.Career, HistoryContribute = Math.Max(member.HistoryContribute, prior?.HistoryContribute ?? 0),
-            Right = Rights(guild),
-            LastGuildId = prior?.LastGuildId ?? 0, CantBeInvited = prior?.CantBeInvited ?? false,
-            PunishTime = prior?.PunishTime ?? 0, MultiApplicationTime = prior?.MultiApplicationTime ?? 0,
-            CatShopInfo = prior?.GuildId == guild.Id ? prior.CatShopInfo?.Clone() ?? new DBGuildCatShopInfo()
-                : new DBGuildCatShopInfo(),
-            IsCatShopAllSubmit = prior?.GuildId == guild.Id && prior.IsCatShopAllSubmit,
-            ActiveRewardReceived = { prior?.GuildId == guild.Id ? prior.ActiveRewardReceived : [] },
-        };
-    }
-
     internal static GuildHeadIcon Icon(GuildStore.State g) => new() { BackgroundType = g.Background, IconType = g.Icon };
     internal static GuildResource Resource(GuildStore.State g) => new()
     {
         Money = g.Money, Contribute = g.Contribute, Materials = g.Materials,
         Reputation = g.Reputation, AuctionMaterials = g.AuctionMaterials,
     };
-
-    private static GuildOfficalRight Rights(GuildStore.State g)
-    {
-        var result = new GuildOfficalRight();
-        foreach (var (right, officials) in g.Rights.OrderBy(r => r.Key))
-        {
-            var row = new OfficalRight { RightType = right };
-            row.AbledOfficial.AddRange(officials.Select(i => (long)i));
-            result.Data.Add(row);
-        }
-        return result;
-    }
 
     private Dictionary<int, List<int>> DefaultRights()
     {
@@ -620,7 +579,7 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
         return s.SendGameAsync(Detail, resp);
     }
 
-    private Task SceneGuildIdCoreAsync(GameSession s) => s.SendGameAsync(SceneGuildId,
+    internal Task SceneGuildIdCoreAsync(GameSession s) => s.SendGameAsync(SceneGuildId,
         new SwitchSceneSyncGuildId { Guildid = Own(s)?.Id ?? 0 });
 
     private async Task SyncOnceCoreAsync(GameSession s, SyncGuildDataOnceReq req)
@@ -918,13 +877,18 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
                 foreach (var view in targetViews)
                     transaction.RoleBlob(view.Member.RoleId, "guild_info", view.Personal.ToByteArray());
                 await roles.CommitAsync(transaction, "guild/kick");
-                // Revoke chat before the first network await; notification failure cannot preserve access.
+                // The view changes at the commit; chat and the guild id handlers follow on the member's loop with the
+                // command's notices (before its replies), or here when the command runs on that loop.
                 foreach (var view in targetViews)
                 {
-                    if (view.Session == null) continue;
-                    view.Session.Guild = view.Personal;
-                    chat.GuildMembershipChanged(view.Session, g.Id);
-                    foreach (var handler in GuildIdChanged.Handlers) handler(view.Session);
+                    if (view.Session is not { } kicked) continue;
+                    kicked.Guild = view.Personal;
+                    await OnMemberAsync(kicked, () =>
+                    {
+                        chat.GuildMembershipChanged(kicked, g.Id);
+                        foreach (var handler in GuildIdChanged.Handlers) handler(kicked);
+                        return Task.CompletedTask;
+                    });
                 }
             }
         }
@@ -936,7 +900,7 @@ public sealed partial class GuildService(GameData data, GuildStore store, RoleSt
                 await PushMember(g, view.Member, GuildMemberInfoChangeNtf.Types.ChangeType.Kick);
                 if (view.Session != null)
                 {
-                    await CharacterService.SyncAsync(view.Session, GuildSync, view.Personal);
+                    await loop.OnSessionAsync(view.Session, s => CharacterService.SyncAsync(s, GuildSync, view.Personal));
                     await SendMemberClear(view.Session, g);
                 }
             }

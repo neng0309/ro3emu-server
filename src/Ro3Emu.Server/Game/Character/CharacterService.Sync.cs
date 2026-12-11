@@ -48,6 +48,7 @@ public sealed partial class CharacterService
     /// <summary>Sends the dataset's change since the last send (the full object, with syncAllMark, the first time).</summary>
     internal static async Task SyncAsync(GameSession session, uint msgId, IMessage now, Action<IMessage>? prepare = null)
     {
+        session.Shards?.Touch(session, "sync"); // the sent views and versions are the session's loop's
         session.PlanPowers?.Invoke(msgId, now);
         var inc = LastSent(session, msgId, now) is { } before
             ? AutoSync.Changes(before, now, NextVersion(session, msgId))
@@ -221,9 +222,12 @@ public sealed partial class CharacterService
         bool acquired = false;
         try
         {
+            // Following work (GameLoop.TrackRuntimeDetachedFollowing) is refused once its session moved loop meanwhile.
+            Func<bool>? moved = session.Shards is { } shards && GameLoop.Follows(session) && shards.Current is var from
+                ? () => shards.ShardOf(session) != from : null;
             if (session.Owners is { } owners)
                 scope = await owners.EnterWithGateAsync("Character.StateLock", session.StateLock,
-                    [Ownership.ReservationKey.Role(roleId!.Value), .. additionalKeys ?? []], cancellation);
+                    [Ownership.ReservationKey.Role(roleId!.Value), .. additionalKeys ?? []], moved, cancellation);
             else await session.StateLock.WaitAsync(cancellation);
             acquired = true;
             if (session.Role?.Id != roleId || !ReferenceEquals(session.Attachment, attachment))

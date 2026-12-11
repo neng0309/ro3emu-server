@@ -5,6 +5,91 @@ namespace Ro3Emu.Tests;
 
 public sealed partial class SurvivorBattleTests
 {
+    /// <summary>The match's tick, its key and its stage change all belong to the room's map loop (Q167 E1.3 and item 6).</summary>
+    [ClientDataFact]
+    public async Task TheMatchTickRunsOnTheRoomsMapLoop()
+    {
+        await HostAsync(2, 1, mapLoops: 2);
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        var stage0 = await StartAsync(alice, bob);
+        var shards = Service<LoopShards>();
+        await OnLoop(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(alice)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+        // The world's ticker posts each match's tick; every participant is in the room, so it runs on the room's map
+        // loop (stage E1.3, Q167) and its stage change reaches both players from there.
+        await NextStageAsync([alice, bob], stage0);
+
+        string snapshot = "";
+        await OnLoop(() => { snapshot = System.Text.Json.JsonSerializer.Serialize(shards.Snapshot()); return Task.CompletedTask; });
+        var origins = System.Text.Json.JsonDocument.Parse(snapshot).RootElement.GetProperty("byOrigin").EnumerateObject()
+            .Select(o => $"{o.Name}={o.Value}").ToList();
+        // The match's own key (Entity timed_match) belongs to the room's map (Q167 item 6), so the tick touches nothing
+        // of another loop.
+        Assert.Empty(origins);
+    }
+
+    /// <summary>
+    /// A match's start touches each player's own state (its battle slot, faction) on that player's loop, whichever
+    /// player readied last and wherever the room opened (stage E1.4).
+    /// </summary>
+    [ClientDataFact]
+    public async Task TheMatchStartTouchesEachPlayerOnItsOwnLoop()
+    {
+        await HostAsync(2, 1, mapLoops: 2);
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        var players = new[] { alice, bob };
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+
+        await StartAsync(players);
+        await OnLoop(() => Task.CompletedTask);
+
+        string snapshot = "";
+        await OnLoop(() => { snapshot = System.Text.Json.JsonSerializer.Serialize(shards.Snapshot(top: 1000)); return Task.CompletedTask; });
+        // Only the start's own touches: the login's tail (activity reconciliation) may still land in the window, and the
+        // matchmaking queue is the world's until its commands move there (next step).
+        var origins = System.Text.Json.JsonDocument.Parse(snapshot).RootElement.GetProperty("byOrigin").EnumerateObject()
+            .Where(o => o.Name.EndsWith(" timed battle ready", StringComparison.Ordinal)).Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.Empty(origins);
+    }
+
+    /// <summary>
+    /// The end of a match runs on the room's map loop like the match's other work (Q167 item 6), and what it does to a
+    /// player that already left the room (its battle slot, faction, stats) runs on that player's new loop (stage E1.4).
+    /// The settlement's obligation rows are each one role's: reserved and written on that role's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task TheMatchEndRunsOnTheRoomsMapLoop()
+    {
+        await HostAsync(2, 1, mapLoops: 2);
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        var players = new[] { alice, bob };
+        var battle = await BattleAsync(players, await StartAsync(players));
+        await PastFreeReviveAsync(players, battle);
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Battles.SettlementCompletedForTest = () => settled.TrySetResult();
+        await bob.SendGameAsync(TimedBattleService.ForceDead, new ChickenPlayerForceDeadReq());
+        Assert.Equal(0, (await Next(bob, TimedBattleService.ForceDead, ChickenPlayerForceDeadResp.Parser)).Result);
+        await settled.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        await OnLoop(() => Task.CompletedTask);
+
+        string snapshot = "";
+        await OnLoop(() => { snapshot = System.Text.Json.JsonSerializer.Serialize(shards.Snapshot(top: 1000)); return Task.CompletedTask; });
+        var origins = System.Text.Json.JsonDocument.Parse(snapshot).RootElement.GetProperty("byOrigin").EnumerateObject()
+            .Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.Empty(origins);
+    }
+
     /// <summary>
     /// 30012 to the main city is allowed from any map (SceneService.TravelAllowed), so a player can leave a running
     /// match with it. Leaving runs the match's own leave, which reserves the match and every participant: the

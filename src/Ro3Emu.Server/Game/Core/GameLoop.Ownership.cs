@@ -37,6 +37,11 @@ public sealed partial class GameLoop
     public void PostRuntimeOnWorld(Func<Task> work, [CallerMemberName] string origin = "runtime")
         => PostCore(() => RunRuntimeIntentAsync(origin, work), bind: false, origin);
 
+    /// <summary><see cref="PostRuntime"/> for one map's work (a room's tick): it runs on the map's loop whichever loop
+    /// queues it. No map (0) is the world's.</summary>
+    public void PostRuntime(long worldScene, Func<Task> work, [CallerMemberName] string origin = "runtime")
+        => PostCore(OnMap(worldScene, () => RunRuntimeIntentAsync(origin, work)), bind: false, origin);
+
     /// <summary><see cref="ScheduleRuntime(TimeSpan, Func{Task}, string)"/> for one map's work (a cast's later hit).</summary>
     public void ScheduleRuntime(long worldScene, TimeSpan delay, Func<Task> work, [CallerMemberName] string origin = "runtime")
         => ScheduleCore(delay, OnMap(worldScene, () => RunRuntimeIntentAsync(origin, work)), bind: false);
@@ -47,6 +52,42 @@ public sealed partial class GameLoop
     /// <summary>Runtime work of one session (a ticker's swing or regeneration) on the loop that would own the session.</summary>
     public void TrackRuntimeDetached(GameSession session, string name, Func<Task> work)
         => TrackDetached(name, OnSession(session, () => RunRuntimeIntentAsync(name, work)));
+
+    /// <summary>
+    /// <see cref="TrackRuntimeDetached(GameSession, string, Func{Task})"/> for work that changes nothing before it takes the
+    /// session's character gate (CharacterService.LockAsync), such as regeneration. When the session moved to another loop
+    /// while the work waited at the gate (a map change held it: stage E1.4, the Moving step), the gate refuses it
+    /// (<see cref="SessionMovedException"/>) and the work starts over on the session's new loop instead of touching the
+    /// session from the old one.
+    /// </summary>
+    public void TrackRuntimeDetachedFollowing(GameSession session, string name, Func<Task> work)
+    {
+        if (Shards is not { } shards) { TrackRuntimeDetached(session, name, work); return; }
+        TrackDetached(name, async () =>
+        {
+            for (int attempt = 1; ; attempt++)
+                try
+                {
+                    await shards.RunAsync(shards.ShardOf(session), () => RunRuntimeIntentAsync(name, () => FollowingAsync(session, work)));
+                    return;
+                }
+                // A session that kept moving: this run is dropped (the next period serves it on its loop).
+                catch (SessionMovedException) when (attempt < MaxFollows) { }
+                catch (SessionMovedException) { return; }
+        });
+    }
+
+    private const int MaxFollows = 3;
+    private static readonly AsyncLocal<GameSession?> FollowedSession = new();
+
+    /// <summary>Whether this flow is <paramref name="session"/>'s following work (<see cref="TrackRuntimeDetachedFollowing"/>).</summary>
+    internal static bool Follows(GameSession session) => ReferenceEquals(FollowedSession.Value, session);
+
+    private static async Task FollowingAsync(GameSession session, Func<Task> work)
+    {
+        FollowedSession.Value = session;
+        await work();
+    }
 
     /// <summary>
     /// <see cref="PostRuntime(Func{Task}, string)"/> on the loop that would own <paramref name="session"/>. Unlike
@@ -77,8 +118,96 @@ public sealed partial class GameLoop
     /// One session's step of a ticker that walks every session (stage E1, <see cref="LoopShards"/>): it runs on the
     /// loop that would own the session. With the loop split off this is just <paramref name="work"/>.
     /// </summary>
-    public Task OnSessionAsync(GameSession session, Func<Task> work) =>
-        Shards is { } shards ? shards.RunAsync(shards.ShardOf(session), work) : work();
+    /// <summary>
+    /// Work of a world family (a team, a guild) entered from a session's request (stage E1.5, Q167): it runs on the world's
+    /// loop, which reserves the family's keys and its members' roles there. Nothing may be held across the hop: a key
+    /// held on a map loop would be borrowed by the world's scope and hide a cross-loop wait (Q167 1).
+    /// </summary>
+    public Task OnWorldAsync(Func<Task> work)
+    {
+        if (Shards is not { } shards || shards.Current == LoopShards.World) return work();
+        if (Owners?.Current is { RuntimeOnly: false } held)
+            throw new InvalidOperationException($"World work entered under {held.Origin}: release the map loop's keys first.");
+        return shards.RunAsync(LoopShards.World, work);
+    }
+
+    /// <summary>
+    /// A session's request to a world family (a guild's caravan, the territories, an auction; stage E1.5, Q167): it runs
+    /// on the world's loop as that family's work, and what it sends, under the scopes it enters or after them, is held in
+    /// one batch that goes out on each session's loop, in order, once the request is done (also when it threw after a
+    /// commit). Under an inherited scope (a role select's login) it runs in place.
+    /// </summary>
+    public async Task<T> OnWorldRequestAsync<T>(Func<Task<T>> work)
+    {
+        T result = default!;
+        await OnWorldRequestAsync(async () => { result = await work(); });
+        return result;
+    }
+
+    /// <inheritdoc cref="OnWorldRequestAsync{T}"/>
+    public Task OnWorldRequestAsync(Func<Task> work)
+    {
+        if (Owners is not { } owners || owners.Current is not { RuntimeOnly: true, Notices: null } request
+            || Shards is not { } shards) return work();
+        return OnWorldAsync(() => shards.RunWorldFamilyAsync(async () =>
+        {
+            var notices = new OwnerNotices(request) { CaptureNested = true };
+            try { await work(); }
+            finally
+            {
+                // Also when the work threw after its commit, or leaked a scope: what it captured has happened.
+                notices.Detach();
+                try { await notices.FlushAsync(); }
+                catch (Exception e) { LogWorldRequestNoticesFailed(_log, e, request.Origin); }
+            }
+        }));
+    }
+
+    /// <summary>
+    /// Sends on the session's loop now, past a world request's batch: a notice whose increment was captured against
+    /// the session's synced view (an economic items notice) must leave before anything its loop computes after it.
+    /// </summary>
+    internal Task SendNowOnSessionAsync(GameSession session, Func<Task> send) => OnSessionAsync(session, async () =>
+    {
+        if (Owners?.Current is not { Notices: { CaptureNested: true } batch } request) { await send(); return; }
+        request.Notices = null;
+        try { await send(); }
+        finally { request.Notices = batch; }
+    });
+
+    /// <summary>
+    /// A session's operation under the scope <paramref name="enter"/> admits. When that scope holds a world family's
+    /// keys (<paramref name="family"/>), it is the family's request (<see cref="OnWorldRequestAsync"/>): the scope is
+    /// entered on the world's loop and <paramref name="work"/>, the session's own state, runs on the session's loop.
+    /// </summary>
+    internal async Task<T> InScopeAsync<T>(GameSession session, bool family, Func<Task<IDisposable?>> enter, Func<Task<T>> work)
+    {
+        if (!family || Shards == null)
+        {
+            using var scope = await enter();
+            return await work();
+        }
+        return await OnWorldRequestAsync(async () =>
+        {
+            using var scope = await enter();
+            T result = default!;
+            await OnSessionAsync(session, async () => result = await work());
+            return result;
+        });
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Committed world request notices failed for {Origin}")]
+    private static partial void LogWorldRequestNoticesFailed(ILogger logger, Exception error, string origin);
+
+    public Task OnSessionAsync(GameSession session, Func<Task> work)
+    {
+        if (Shards is not { } shards) return work();
+        int target = shards.ShardOf(session);
+        // A hop that keeps another loop's keys (the world's request on its member, MarketStore's participant): its
+        // nested scopes borrow that context. E2 must carry it across or enter there on its own (heldHops).
+        if (target != shards.Current && Owners?.Current is { RuntimeOnly: false }) shards.CountHeldHop();
+        return shards.RunAsync(target, work);
+    }
 
     /// <summary>
     /// A ticker's synchronous step for one session (its slot state, the posts it queues) on the loop that would own the

@@ -300,16 +300,19 @@ public sealed partial class OwnerRegistry
         Current is not { RuntimeOnly: false } parent || Reservations.Covers(parent.Operation, keys);
     /// <summary>
     /// Stage E1 accounting (<see cref="LoopShards"/>): a reservation of the realm or a shared entity belongs to the world
-    /// loop, one of a role to the loop of that role's session. A nested request that borrows its parent's keys counts too.
+    /// loop, one of an entity on a runtime map (<see cref="ReservationKey.Scene"/>) to that map's loop, one of a role to
+    /// the loop of that role's session. A nested request that borrows its parent's keys counts too.
     /// </summary>
     private void TouchShards(ReservationKey[] keys)
     {
         if (_loop.Shards is not { } shards) return;
         foreach (var key in keys)
-            if (key.Kind is ReservationKind.Realm or ReservationKind.Entity) shards.TouchWorld("reserve-world");
+            if (key is { Kind: ReservationKind.Entity, OwnerRole: not 0 }) shards.ReserveRole(key.OwnerRole, "reserve-role");
+            else if (key is { Kind: ReservationKind.Entity, Scene: not 0 }) shards.TouchMap(key.Scene, "reserve-map");
+            else if (key.Kind is ReservationKind.Realm or ReservationKind.Entity) shards.TouchWorld("reserve-world");
             else if (key.Kind is ReservationKind.RolePart or ReservationKind.RoleLifecycle
                 && long.TryParse(key.Id, System.Globalization.CultureInfo.InvariantCulture, out long role))
-                shards.TouchRole(role, "reserve-role");
+                shards.ReserveRole(role, "reserve-role");
     }
 
     public Task<LegacyOwnerScope> EnterAsync(string origin, params ReservationKey[] keys)
@@ -418,8 +421,14 @@ public sealed partial class OwnerRegistry
     /// <summary>Declare the complete scope together with an old semaphore. Independent intents do not
     /// retain owner keys while queued at that gate. At wake-up, TryEnter either admits both in the same
     /// loop turn or releases the gate before waiting for an owner. The caller releases the gate.</summary>
+    /// <remarks><paramref name="moved"/>: checked each time an admission of its own takes the gate (not when a held
+    /// scope is borrowed), before any key is counted or reserved; true refuses the caller with
+    /// <see cref="SessionMovedException"/>.</remarks>
+    internal Task<LegacyOwnerScope> EnterWithGateAsync(string origin, SemaphoreSlim gate,
+        ReservationKey[] keys, CancellationToken cancellation = default) => EnterWithGateAsync(origin, gate, keys, null, cancellation);
+
     internal async Task<LegacyOwnerScope> EnterWithGateAsync(string origin, SemaphoreSlim gate,
-        ReservationKey[] keys, CancellationToken cancellation = default)
+        ReservationKey[] keys, Func<bool>? moved, CancellationToken cancellation)
     {
         AssertLoop();
         if (Current is { RuntimeOnly: false } parent)
@@ -437,6 +446,7 @@ public sealed partial class OwnerRegistry
             try
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (moved?.Invoke() == true) throw new SessionMovedException();
                 if (TryEnter(origin, keys, retry) is { } scope) return scope;
             }
             catch { gate.Release(); throw; }
