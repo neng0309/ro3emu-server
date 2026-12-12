@@ -164,6 +164,13 @@ public sealed partial class GameLoop
     }
 
     /// <summary>
+    /// Sends the notices a world request captured so far (each on its session's loop), as its own flush would: for a
+    /// request that commits, then waits for other operations before it goes on. Outside a request it does nothing.
+    /// </summary>
+    internal Task FlushRequestNoticesAsync(Func<Func<Task>, Task>? dispatch = null) =>
+        Owners?.Current is { Notices: { CaptureNested: true } batch } ? batch.FlushSoFarAsync(dispatch) : Task.CompletedTask;
+
+    /// <summary>
     /// Sends on the session's loop now, past a world request's batch: a notice whose increment was captured against
     /// the session's synced view (an economic items notice) must leave before anything its loop computes after it.
     /// </summary>
@@ -209,6 +216,15 @@ public sealed partial class GameLoop
         return shards.RunAsync(target, work);
     }
 
+    /// <summary><see cref="OnSessionAsync(GameSession, Func{Task})"/> with a result.</summary>
+    public Task<T> OnSessionAsync<T>(GameSession session, Func<Task<T>> work)
+    {
+        if (Shards is not { } shards) return work();
+        int target = shards.ShardOf(session);
+        if (target != shards.Current && Owners?.Current is { RuntimeOnly: false }) shards.CountHeldHop();
+        return shards.RunAsync(target, work);
+    }
+
     /// <summary>
     /// A ticker's synchronous step for one session (its slot state, the posts it queues) on the loop that would own the
     /// session, until the scope is disposed. With the split off it does nothing.
@@ -236,9 +252,14 @@ public sealed partial class GameLoop
         Shards is { } shards ? () => shards.RunAsync(shards.ShardOf(session), work) : work;
 
     /// <summary>Work on one map's state from another loop (the world's line sweep), awaited: it runs on the map's loop.
-    /// With the split off this is just <paramref name="work"/>.</summary>
-    public Task OnMapAsync(long worldScene, Func<Task> work) =>
-        Shards is { } shards && worldScene != 0 ? shards.RunAsync(shards.ShardOf(worldScene), work) : work();
+    /// With the split off this is just <paramref name="work"/>. Held keys go along as in <see cref="OnSessionAsync(GameSession, Func{Task})"/>.</summary>
+    public Task OnMapAsync(long worldScene, Func<Task> work)
+    {
+        if (Shards is not { } shards || worldScene == 0) return work();
+        int target = shards.ShardOf(worldScene);
+        if (target != shards.Current && Owners?.Current is { RuntimeOnly: false }) shards.CountHeldHop();
+        return shards.RunAsync(target, work);
+    }
 
     /// <summary>Map work runs on the loop the map has when the work is queued: a timer that fires after its map closed
     /// (and was unplaced) must not place it again.</summary>

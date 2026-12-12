@@ -85,7 +85,9 @@ public sealed partial class TrainingService : IShardTicker
         scene.Leaving.Subscribe(s => { _attempts.Remove(s); return Task.CompletedTask; });
         combat.EventDamageRecorded.Subscribe((s, m, amount) =>
         {
-            if (!_attempts.TryGetValue(s, out var a) || a.Dummy != m || s.InstanceId != a.Room.Id || s.SceneLoading)
+            // The dummy's map first: a caster who changed scenes mid-cast is another loop's, and so is the attempt.
+            if (s.WorldScene != m.WorldScene || s.SceneLoading || !_attempts.TryGetValue(s, out var a) || a.Dummy != m
+                || s.InstanceId != a.Room.Id)
                 return Task.CompletedTask;
             // Hits during the countdown do not count; the client's own DPS count opens at Begin too (LC_System_Piling).
             if (a.Running && Now >= a.Begin && Now < a.End && amount > 0) a.Damage = checked(a.Damage + amount);
@@ -144,12 +146,13 @@ public sealed partial class TrainingService : IShardTicker
     {
         var room = _instances.Create(map, [s]);
         var old = _attempts.GetValueOrDefault(s);
-        if (!await _instances.EnterAsync(room, s, 3)) return;
-        _attempts[s] = new Attempt
+        // The attempt is the session's: written as it arrives, on the room's loop (stage E1.5). Not before the entry:
+        // leaving the old scene clears it.
+        await _instances.EnterAsync(room, s, 3, arrived: entered => _attempts[entered] = new Attempt
         {
             Room = room, Challenge = map == 2100011,
             Race = old?.Race ?? 2, Element = old?.Element ?? 1, Size = old?.Size ?? 2
-        };
+        });
     }
 
     private async Task LoadedAsync(GameSession s)
@@ -261,8 +264,9 @@ public sealed partial class TrainingService : IShardTicker
 
     public async Task ClaimAsync(GameSession s, TrainingAimAwardReq req)
     {
+        // The claims row is the role's own: counted on its loop (stage E1.5), not as a world entity.
         using var held = await CharacterService.Lock(s,
-            [ReservationKey.Entity("training-claims", s.Role!.Id.ToString())]);
+            [ReservationKey.Entity("training-claims", s.Role!.Id.ToString()) with { OwnerRole = s.Role.Id }]);
         int result = Gate(s);
         if (result == 0 && (req.AimAwardIds.Count == 0 || req.AimAwardIds.Distinct().Count() != req.AimAwardIds.Count)) result = ErrorCodes.Parameter;
         long rootJob = RootJob(_data, s.Progress?.Career ?? 0);

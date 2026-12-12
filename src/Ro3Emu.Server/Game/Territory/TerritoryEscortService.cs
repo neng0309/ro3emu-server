@@ -226,10 +226,16 @@ public sealed partial class TerritoryEscortService : IGameTicker, ICombatRule, I
             if (Interlocked.Exchange(ref _disposed, 1) == 0) release();
         }
     }
-    private Ownership.ReservationKey[] MutationKeys(GameSession? actor, bool includeOnlineRoles,
+    private bool EpochChanged => ledger.SeasonStart != _clock.SeasonStart || ledger.PlayBook != _clock.PlayBook || ledger.Cycle != _clock.Cycle;
+
+    private Ownership.ReservationKey[] MutationKeys(GameSession? actor, bool reconcile,
         IReadOnlyCollection<long>? additionalRoles = null, IReadOnlyCollection<long>? additionalGuilds = null,
         bool includeAllGuilds = false)
     {
+        // An epoch rollover realigns every online escort role: it is the realm's (stage E1.5), which stops the map
+        // loops, rather than a reservation of each role from the world's tick. Read on every try, as the epoch can
+        // turn while the reconciliation waits.
+        if (reconcile && EpochChanged) return [Ownership.ReservationKey.Realm];
         var keys = new HashSet<Ownership.ReservationKey>
         {
             Ownership.ReservationKey.Entity("realm", nameof(RealmStateKind.TerritoryEscort)),
@@ -237,13 +243,6 @@ public sealed partial class TerritoryEscortService : IGameTicker, ICombatRule, I
         if (actor?.Role is { } role) keys.Add(Ownership.ReservationKey.Role(role.Id));
         foreach (long extraRole in additionalRoles ?? [])
             if (extraRole > 0) keys.Add(Ownership.ReservationKey.Role(extraRole));
-        if (includeOnlineRoles)
-        {
-            foreach (var cart in ledger.Carts.Values)
-                if (cart.Owner > 0) keys.Add(Ownership.ReservationKey.Role(cart.Owner));
-            foreach (var peer in _sessions.All().Where(s => s.Role != null && s.Instances.TerritoryEscort != null))
-                keys.Add(Ownership.ReservationKey.Role(peer.Role!.Id));
-        }
         foreach (long guild in (includeAllGuilds ? ledger.Goods.Keys.Concat(ledger.Listings.Values.SelectMany(x =>
                      new[] { x.Seller, x.Buyer }.Concat(x.Applications.Keys)))
                  .Concat(ledger.Carts.Values.Select(x => x.Guild)).Concat(_guilds.List().Select(g => g.Id)) : [])
@@ -253,15 +252,15 @@ public sealed partial class TerritoryEscortService : IGameTicker, ICombatRule, I
         return [.. keys];
     }
     private async Task<Ownership.LegacyOwnerScope?> EnterGateAsync(string origin, GameSession? actor = null,
-        bool includeOnlineRoles = false, IReadOnlyCollection<long>? additionalRoles = null,
+        bool reconcile = false, IReadOnlyCollection<long>? additionalRoles = null,
         IReadOnlyCollection<long>? additionalGuilds = null, bool includeAllGuilds = false)
     {
         if (_loop.Owners is not { } owners) { await _gate.WaitAsync(); return null; }
         while (true)
         {
             var scope = await owners.EnterWithGateAsync(origin, _gate,
-                MutationKeys(actor, includeOnlineRoles, additionalRoles, additionalGuilds, includeAllGuilds));
-            var needed = MutationKeys(actor, includeOnlineRoles, additionalRoles, additionalGuilds, includeAllGuilds);
+                MutationKeys(actor, reconcile, additionalRoles, additionalGuilds, includeAllGuilds));
+            var needed = MutationKeys(actor, reconcile, additionalRoles, additionalGuilds, includeAllGuilds);
             if (owners.Reservations.Covers(scope.Context.Operation, needed) ||
                 owners.AuditUncovered($"{origin} under {scope.Context.Origin} needs {string.Join(",", needed)}")) return scope;
             _gate.Release();
@@ -413,8 +412,8 @@ public sealed partial class TerritoryEscortService : IGameTicker, ICombatRule, I
 
     public async Task LoginAsync(GameSession s)
     {
-        // No escort reconciliation inside the login (it reserved the realm escort ledger, every guild and the
-        // online roles). The one-second Tick runs it from startup and re-aligns online roles on a season change.
+        // No escort reconciliation inside the login (it reserves the escort ledger and every guild, and the realm on an
+        // epoch change). The one-second Tick runs it from startup and re-aligns online roles on a season change.
         var bytes = _roles.LoadTerritoryEscort(s.Role!.Id);
         var current = bytes == null ? new RoleState() : JsonSerializer.Deserialize<RoleState>(bytes) ?? new RoleState();
         if (AlignRole(current))
@@ -502,6 +501,15 @@ public sealed partial class TerritoryEscortService : IGameTicker, ICombatRule, I
         return uid >= CargoUidBase && uid < CargoUidBase * 2;
     }
 
+    /// <summary>A member's escort request is the escort's (stage E1.5, Q167): it runs on the world's loop, which holds
+    /// the ledger, the guilds and their rows (<see cref="GameLoop.OnWorldRequestAsync"/>).</summary>
+    public Task<bool> HandleOnWorldAsync(GameSession s, uint id, ReadOnlyMemory<byte> body) =>
+        IsOwnerRequest(id) ? _loop.OnWorldRequestAsync(() => HandleAsync(s, id, body)) : Task.FromResult(false);
+
+    /// <inheritdoc cref="HandleOnWorldAsync"/>
+    public Task<bool> HandleSharedOnWorldAsync(GameSession s, uint id, ReadOnlyMemory<byte> body) =>
+        IsSharedOwnerRequest(s, id, body) ? _loop.OnWorldRequestAsync(() => HandleSharedAsync(s, id, body)) : Task.FromResult(false);
+
     public async Task<bool> HandleAsync(GameSession s, uint id, ReadOnlyMemory<byte> body)
     {
         if (!IsOwnerRequest(id)) return false;
@@ -532,7 +540,10 @@ public sealed partial class TerritoryEscortService : IGameTicker, ICombatRule, I
             case QueryOwner: await QueryOwnerAsync(s, EscortQueryGuildByOwnerReq.Parser.ParseFrom(body.Span)); break;
             case Mark: await MarkAsync(s, EscortSetMarkPosReq.Parser.ParseFrom(body.Span)); break;
             case Gather: await GatherAsync(s, EscortGatherReq.Parser.ParseFrom(body.Span)); break;
-            case GroupTransfer: await GroupTransferAsync(s, EscortGroupTransferReq.Parser.ParseFrom(body.Span)); break;
+            // The transfer is the member's scene change: on its loop (stage E1.5).
+            case GroupTransfer:
+                await _loop.SendNowOnSessionAsync(s, () => GroupTransferAsync(s, EscortGroupTransferReq.Parser.ParseFrom(body.Span)));
+                break;
             case UseNpcSkill: await UseNpcSkillAsync(s, EscortUseNpcSkillReq.Parser.ParseFrom(body.Span)); break;
             default: return false;
         }

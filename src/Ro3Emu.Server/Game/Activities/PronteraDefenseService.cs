@@ -217,8 +217,12 @@ public sealed partial class PronteraDefenseService : IGameTicker
             roundChanged = round != _activeRound;
             if (roundChanged)
             {
-                foreach (var actor in _actors.Values.ToArray())
-                { actor.Dead = true; actor.Target = null; await _world.RemoveUnitAsync(actor); }
+                // The invaders are their lines' units: removed on each map's loop, as they were born (stage E1.5).
+                foreach (var line in _actors.Values.GroupBy(actor => actor.WorldScene).ToArray())
+                    await _loop.OnMapAsync(line.Key, async () =>
+                    {
+                        foreach (var actor in line) { actor.Dead = true; actor.Target = null; await _world.RemoveUnitAsync(actor); }
+                    });
                 _actors.Clear(); _restore.Clear(); _spawned.Clear(); _activeRound = round;
                 _lastDamageMinute = now / 60; // the first loss comes a full minute into the round
             }
@@ -259,8 +263,9 @@ public sealed partial class PronteraDefenseService : IGameTicker
                 }
             }
         }
+        // Each player's round settles on the player's loop (stage E1.5): the clock is the world's, the reward the role's.
         if (roundChanged)
-            await RoleFanout.EachAsync(_sessions.All().Where(s => s.Role != null && s.Activities.ActivitiesReady),
+            await RoleFanout.EachOnSessionAsync(_sessions.All().Where(s => s.Role != null && s.Activities.ActivitiesReady),
                 async s => { await SettleClosedOwnedAsync(s); await NotifyAsync(s); });
     }
 
@@ -425,7 +430,7 @@ public sealed partial class PronteraDefenseService : IGameTicker
         if (_restore.Remove(monster.Uid, out long restore)) await RestoreAsync(monster.SceneEntry, restore);
     }
 
-    /// <summary>The role's own round settlement entities, reserved up front by the role select (the season
+    /// <summary>The role's own round settlement parts, reserved up front by the role select (the season
     /// comes from the role's blob, served by the login snapshot).</summary>
     internal Ownership.ReservationKey[] LoginKeys(long roleId)
     {
@@ -434,9 +439,11 @@ public sealed partial class PronteraDefenseService : IGameTicker
         return SettlementKeys(roleId, season);
     }
 
+    /// <summary>A round's settlement is the role's own (its timed_activity blob and its award): parts of the role, on
+    /// the role's loop, not world entities.</summary>
     private static Ownership.ReservationKey[] SettlementKeys(long roleId, long season) =>
         [.. Enumerable.Range(1, 4).Select(round =>
-            Ownership.ReservationKey.Entity("prontera_round_settlement", $"{season}/{round}/{roleId}"))];
+            Ownership.ReservationKey.Role(roleId, $"prontera_round_settlement/{season}/{round}"))];
 
     private async Task SettleClosedOwnedAsync(GameSession session)
     {
@@ -493,7 +500,7 @@ public sealed partial class PronteraDefenseService : IGameTicker
     }
 
     private Task NotifyAsync(GameSession s) => Changed?.Invoke(s) ?? Task.CompletedTask;
-    private Task NotifyAllAsync() => RoleFanout.EachAsync(
+    private Task NotifyAllAsync() => RoleFanout.EachOnSessionAsync(
         _sessions.All().Where(s => s.Role != null && s.Activities.ActivitiesReady), NotifyAsync);
     private static State CopyState(State source) => JsonSerializer.Deserialize<State>(JsonSerializer.SerializeToUtf8Bytes(source))!;
 

@@ -69,13 +69,15 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         return (receipts, legs);
     }
 
+    private int _mapLoops;
+
     public async Task InitializeAsync()
     {
         var (hp, mp, gp) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
             o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data"); o.SeasonStart = "2026-08-01";
-            o.HttpPort = hp; o.MicroGatePort = mp; o.GameGatePort = gp;
+            o.HttpPort = hp; o.MicroGatePort = mp; o.GameGatePort = gp; o.Loops.MapLoops = _mapLoops;
         }, _clock);
         SureHitRolls.Install(_app); // lethal hits are prepared; a FLEE miss would only be noise
         await _app.StartAsync();
@@ -327,6 +329,77 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         Assert.False((await Info(alice)).Data.DataInfo.DifficultyInfo[1].StageReward[1]);
         Assert.Equal(0, await Open(alice)); // the test clear did not consume the real Sunday occurrence
         Assert.True(Service<GuildChallengeStore>().Load(guild).Cycle > 0);
+    }
+
+    /// <summary>
+    /// A stage's settlement holds the realm, which is the world's (stage E1.5): a kill on the room's map loop settles on
+    /// the world's loop, paying the present members, publishing the guild's auction and telling the absent member.
+    /// </summary>
+    [ClientDataFact]
+    public async Task AStageKilledOnTheRoomsLoopSettlesOnTheWorldsLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await using var carol = await InWorld("Carol");
+        long guild = await Guild(alice, bob, carol);
+        await Gm(alice, "!guildchallenge open");
+        Assert.Equal(0, await Open(alice));
+        Assert.Equal(0, await Enter(alice)); long room = await Load(alice);
+        Assert.Equal(0, await Enter(bob)); Assert.Equal(room, await Load(bob));
+        await Command(alice, "DungeonStart");
+        await Command(bob, "DungeonStart");
+        await Command(alice, "DungeonWin");
+        var shards = Service<LoopShards>();
+        await OnLoop(() =>
+        {
+            // The room and the absent member's town are on different map loops.
+            Assert.NotEqual(shards.ShardOf(Session(alice)), shards.ShardOf(Session(carol)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+        await Kill(alice);
+        foreach (var b in new[] { alice, bob })
+            Assert.Equal(DungeonRes.Success, (await Next(b, DungeonService.Result, DungeonResNotify.Parser)).Res);
+        await Next(carol, GuildChallengeService.Notify, GuildDungeonChallengeSync.Parser); // the absent member, on its own loop
+        Assert.Contains(Service<AuctionStore>().Items(), r => r.GuildId == guild);
+        var snapshot = JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        // Nothing but the test's own reach into the room (its kill) crosses a loop.
+        Assert.DoesNotContain(origins, o => !o.Contains(" GuildChallengeTests.", StringComparison.Ordinal));
+        Assert.True(snapshot.GetProperty("underRealm").GetInt64() > 0);
+        Assert.Equal(0, snapshot.GetProperty("heldHops").GetInt64()); // nothing waits on a map loop under the realm
+    }
+
+    /// <summary>
+    /// A member's login reserves its guild's rows and its own role (the challenge rollover and the caravan step write
+    /// no other member), not the role of a member in town on a map loop (stage E1.5).
+    /// </summary>
+    [ClientDataFact]
+    public async Task AMembersLoginLeavesTheOtherMembersOnTheirLoops()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        await using var alice = await InWorld("Alice");
+        var bob = await InWorld("Bob");
+        await Guild(alice, bob);
+        await bob.DisposeAsync();
+        await QuestProbe.OfflineAsync(_app, "bob");
+        var shards = Service<LoopShards>();
+        await OnLoop(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(alice)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+        await using var again = await InWorld("Bob", create: false);
+        var snapshot = JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.DoesNotContain(snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+            o => o.Contains(" W->M ", StringComparison.Ordinal));
     }
 
     [ClientDataFact]
@@ -652,9 +725,47 @@ public sealed class GuildChallengeTests : IAsyncLifetime
     [ClientDataFact]
     public async Task MusterCallsOnlineMembersToTheSelectedStageWithTheCallerAsUid()
     {
+        await MusterCallsAsync();
+    }
+
+    /// <summary>
+    /// A guild's challenge is the world's (stage E1.5): its info, open and muster commands from map loops are its
+    /// requests on the world's loop and reserve nothing of the world's from a map.
+    /// </summary>
+    [ClientDataFact]
+    public async Task ChallengeCommandsFromMapLoopsAreTheWorldsRequests()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var shards = Service<LoopShards>();
+        await MusterCallsAsync(async (alice, bob) =>
+        {
+            // Bob on another map, so the calls to him leave on another map loop than the caller's.
+            await Gm(bob, "!warp 10110");
+            await bob.Inbox.WaitAsync(e => e.IsGame(MsgId.SwitchSceneLine), Wait);
+            await bob.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = 10110 });
+            await bob.Inbox.WaitAsync(e => e.IsGame(MsgId.SceneLoaded), Wait);
+            await OnLoop(() =>
+            {
+                Assert.NotEqual(shards.ShardOf(Session(alice)), shards.ShardOf(Session(bob)));
+                shards.Reset();
+                return Task.CompletedTask;
+            });
+        });
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        Assert.True(snapshot.GetProperty("remote").GetInt64() > 0);
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("guild-challenge/", StringComparison.Ordinal)
+            || o.Contains("dispatcher/economic request", StringComparison.Ordinal));
+    }
+
+    private async Task MusterCallsAsync(Func<BotClient, BotClient, Task>? beforeCommands = null)
+    {
         await using var alice = await InWorld("Alice");
         await using var bob = await InWorld("Bob");
         await Guild(alice, bob);
+        if (beforeCommands != null) await beforeCommands(alice, bob);
         static DungeonCallMemberReq Call(long scene = 3011130) => new() { DungeonID = scene };
         async Task<int> Muster(BotClient bot, long scene = 3011130)
         {
@@ -666,6 +777,7 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         Assert.Equal(ErrorCodes.ActivityPeriod, await Muster(alice));
         await Gm(alice, "!guildchallenge open");
         Assert.Equal(ErrorCodes.Parameter, await Muster(alice));
+        Assert.Equal(0, (await Info(bob)).Result);
         Assert.Equal(0, await Open(alice));
         Assert.Equal(ErrorCodes.GuildPermission, await Muster(bob));
         Assert.Equal(ErrorCodes.Parameter, await Muster(alice, 3011120));

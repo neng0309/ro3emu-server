@@ -232,11 +232,11 @@ public sealed partial class CharacterService(RoleStore roles, ItemStore itemStor
             && ReferenceEquals(lifeUse.Session, session))
         {
             lifeUse.PendingStateChanged = null;
-            foreach (var handler in pending) handler(session);
+            this.PublishStateChanged(session, pending);
         }
         await SyncItemsAsync(session);
         if (stats) await SendStatsAsync(session);
-        foreach (var handler in StateChanged.Handlers) handler(session);
+        this.PublishStateChanged(session);
     }
 
     internal ItemBaseInfo ItemInfoOf(InvItem item) => _inventory.ItemInfo(item);
@@ -327,11 +327,11 @@ public sealed partial class CharacterService(RoleStore roles, ItemStore itemStor
     internal GameLoop Loop => loop;
 
     /// <summary>An exchange under the caller's held character gate. The bag is the session's own state: from another
-    /// loop (a world family's command spending its actor's items) the exchange runs on the session's loop.</summary>
-    internal Task<List<InvItem>?> ExchangeLockedAsync(GameSession session, ExchangeRequest request) =>
-        loop.Shards is { } shards && shards.Current != shards.ShardOf(session)
-            ? shards.RunAsync(shards.ShardOf(session), () => _inventory.ExchangeLockedAsync(session, request))
-            : _inventory.ExchangeLockedAsync(session, request);
+    /// loop (a world family's command spending its actor's items) the exchange runs on the session's loop. Under the
+    /// world's Realm (a settlement paying its members) it runs in place: Realm stops the map loops, a hop would wait on
+    /// one. ApplyAwardAsync pays the same way.</summary>
+    internal Task<List<InvItem>?> ExchangeLockedAsync(GameSession session, ExchangeRequest request) => loop.Shards is { UnderRealm: false }
+        ? loop.OnSessionAsync(session, () => _inventory.ExchangeLockedAsync(session, request)) : _inventory.ExchangeLockedAsync(session, request);
     internal Task<List<InvItem>?> ExchangeAsync(GameSession session, IReadOnlyList<(int Entry, long Count)> cost,
         IReadOnlyList<(int Entry, int Count)> goods, DBPetInfo nextPets) => _inventory.ExchangeAsync(session, cost, goods, nextPets);
     internal EconomyMutation FamilyEconomy(GameSession session, string kind, IReadOnlyList<(int Entry, long Count)> costs,

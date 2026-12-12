@@ -50,9 +50,14 @@ public sealed partial class GuildChallengeService : IGameTicker
                 .Where(value => value > 0).Distinct().Select(value => ReservationKey.Role(value))];
     }
 
-    /// <summary>The login's cycle rollover writes its guild's challenge state; the role select reserves the
-    /// same keys as the challenge gate up front.</summary>
-    internal ReservationKey[] LoginKeys(long roleId) => _guilds.ForRole(roleId) is { } g ? Keys(g.Id, roleId) : [];
+    /// <summary>The login's cycle rollover writes only its guild's challenge state: the role select reserves the guild
+    /// rows and the role, not every member (a member's login reached into their map loops, stage E1.5).</summary>
+    internal ReservationKey[] LoginKeys(long roleId)
+    {
+        if (_guilds.ForRole(roleId) is not { } g) return [];
+        string id = g.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return [ReservationKey.Entity("guild", id), ReservationKey.Entity("guild_challenge", id), ReservationKey.Role(roleId)];
+    }
 
     private async Task<LegacyOwnerScope> EnterWithGateAsync(string origin, long guild, long role)
     {
@@ -161,7 +166,7 @@ public sealed partial class GuildChallengeService : IGameTicker
             await Owner.ClientEventAsync(session, req);
             return true;
         }
-        Task IDungeonMode.SettleAsync(DungeonService.Attempt attempt, bool won) => Owner.SettleAsync(attempt, won);
+        Task IDungeonMode.SettleAsync(DungeonService.Attempt attempt, bool won) => Owner.SettleOnWorldAsync(attempt, won);
     }
 
     private static Run? RunOf(DungeonService.Attempt? attempt) => attempt?.Mode as Run;
@@ -349,7 +354,11 @@ public sealed partial class GuildChallengeService : IGameTicker
         await s.SendGameAsync(Notify, Snapshot(s));
     }
 
-    public async Task InfoAsync(GameSession s)
+    // A guild's challenge is the world's (stage E1.5): each command is the challenge's request on the world's loop, its
+    // replies and the muster's calls leaving from the request's batch on each member's loop.
+    public Task InfoAsync(GameSession s) => _loop.OnWorldRequestAsync(() => InfoOnWorldAsync(s));
+
+    private async Task InfoOnWorldAsync(GameSession s)
     {
         var guild = Guild(s)?.Id ?? 0;
         var role = s.Role;
@@ -372,7 +381,9 @@ public sealed partial class GuildChallengeService : IGameTicker
         finally { _gate.Release(); }
     }
 
-    public async Task OpenAsync(GameSession s, GuildDungeonChallengeOpenReq req)
+    public Task OpenAsync(GameSession s, GuildDungeonChallengeOpenReq req) => _loop.OnWorldRequestAsync(() => OpenOnWorldAsync(s, req));
+
+    private async Task OpenOnWorldAsync(GameSession s, GuildDungeonChallengeOpenReq req)
     {
         var guild = Guild(s)?.Id ?? 0;
         var role = s.Role;
@@ -413,7 +424,10 @@ public sealed partial class GuildChallengeService : IGameTicker
     /// (inferred) A call needs the open activity, a selected unfinished stage matching dungeonID, and waits
     /// GVESummonButtonCd seconds per guild.
     /// </summary>
-    public async Task CallMembersAsync(GameSession s, DungeonCallMemberReq req)
+    public Task CallMembersAsync(GameSession s, DungeonCallMemberReq req) =>
+        _loop.OnWorldRequestAsync(() => CallMembersOnWorldAsync(s, req));
+
+    private async Task CallMembersOnWorldAsync(GameSession s, DungeonCallMemberReq req)
     {
         var guild = Guild(s)?.Id ?? 0;
         var role = s.Role;
@@ -508,6 +522,14 @@ public sealed partial class GuildChallengeService : IGameTicker
 
     /// <summary>A settled stage attempt, won or lost, for each guild member present (quest target 103014); listeners post.</summary>
     public SyncHook<GameSession> Participated { get; } = new("GuildChallengeService.Participated");
+
+    /// <summary>
+    /// The settlement holds the realm, which is the world's (stage E1.5): from the room's loop it runs on the world's,
+    /// where the realm covers the room, its members and the guild's auction. Under a held durable scope it runs in place
+    /// (a timer or request already admitted under Realm on the world's loop).
+    /// </summary>
+    private Task SettleOnWorldAsync(DungeonService.Attempt a, bool won) => _loop.Owners?.Current is { RuntimeOnly: false }
+        ? SettleAsync(a, won) : _loop.OnWorldAsync(() => SettleAsync(a, won));
 
     internal async Task SettleAsync(DungeonService.Attempt a, bool won)
     {

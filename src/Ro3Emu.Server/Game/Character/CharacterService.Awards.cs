@@ -104,9 +104,10 @@ public sealed partial class CharacterService
     {
         using var _ = stateLockHeld ? null : await LockAsync(session);
         var context = RequireOwnedRole(session);
-        return await ApplyAwardCoreAsync(session, context, plan, taskBaseExp, costs, deliveredTaskState,
+        Task<bool> Core() => ApplyAwardCoreAsync(session, context, plan, taskBaseExp, costs, deliveredTaskState,
             taskRuntimeState, manifestType, expectedDaily, nextDaily, expectedTasks, persist, committed,
             familyEconomy, ownedAward, suppressRewardNotice, rewardIndexes, holdKillBagSync);
+        return loop.Shards is { UnderRealm: false } ? await loop.OnSessionAsync(session, Core) : await Core();
     }
 
     private sealed class AwardStaging
@@ -442,8 +443,8 @@ public sealed partial class CharacterService
             await session.SendGameAsync(EquipmentService.ItemAutoDecomposeNotice, s.Decomposed);
         foreach (var (entry, count) in s.Gained) foreach (var handler in ItemGained.Handlers) handler(session, entry, count);
         foreach (var handler in ItemsAwarded.Handlers) handler(session, s.Gained);
-        if (!QuietKillAward(s, out var only)) foreach (var handler in StateChanged.Handlers) handler(session);
-        else foreach (var handler in StateChanged.Handlers) if (only?.Contains(handler) == true) handler(session);
+        if (!QuietKillAward(s, out var only)) this.PublishStateChanged(session);
+        else this.PublishStateChanged(session, this.StateChangedOnly(only));
     }
 
     /// <summary>

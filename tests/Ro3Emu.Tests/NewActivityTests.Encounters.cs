@@ -278,6 +278,75 @@ public sealed partial class NewActivityTests
         Assert.True(Zeny(festival.BetAward(1)) > Zeny(festival.BetAward(1_000_000)));
     }
 
+    /// <summary>
+    /// A training attempt is the session's: entering a training room, or switching its mode, writes it as the session
+    /// arrives, on the room's loop (stage E1.5).
+    /// </summary>
+    [ClientDataFact]
+    public async Task ATrainingAttemptIsWrittenOnItsSessionsLoop()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var bot = await InWorld("TrainLoop");
+        await Gm(bot, "!lvl 99");
+        await Next(bot, TrainingService.Sync, DBTrainingGroundInfoIncrement.Parser);
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+        await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = 2100009 });
+        Assert.Equal(0, (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result);
+        await LoadPrivate(bot, 2100009);
+        var shardOfFirst = await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.ShardOf(Session(bot))));
+        await bot.SendGameAsync(84061, new NullArg());
+        Assert.Equal(0, (await Next(bot, 84061, TrainingChallengeModeResp.Parser)).Result);
+        await LoadPrivate(bot, 2100011);
+        // Both moves change loops (field -> room, room -> room), or the test would not see the writes it guards.
+        var shardOfSecond = await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.ShardOf(Session(bot))));
+        Assert.NotEqual(shardOfFirst, shardOfSecond);
+
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.Snapshot(400))));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        // No hop of the attempt's own; the room's entry (its spawns on the room's loop under the role's key) counts its
+        // held hops for E2 (GameLoop.OnMapAsync).
+        Assert.DoesNotContain(origins, o => o.Contains("training/", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The festival's round is realm state (stage E1.5): a bet and an entry from a map's loop take its keys on the
+    /// world's loop, and the entry's scene change stays on the member's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task AFestivalBetAndEntryFromAMapLoopAreTheWorldsRequests()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var bot = await InWorld("FestLoop");
+        await Gm(bot, "!lvl 99");
+        _clock.SetLocal(2026, 10, 9, 18, 30, 10);
+        await OnLoop(() => Service<Ro3Emu.Server.Game.Ownership.OwnerRegistry>()
+            .RunRuntimeAsync("test/daily reconcile", () => Service<DailyActivityService>().ReconcileAsync(Session(bot))));
+        await OnLoop(() => Service<Ro3Emu.Server.Game.Ownership.OwnerRegistry>()
+            .RunRuntimeAsync("test/festival reconcile", () => Service<FestivalService>().ReconcileAsync()));
+        _clock.SetLocal(2026, 10, 9, 18, 32);
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+
+        await bot.SendGameAsync(DailyActivityService.RingAccept, new CommonDailyActivityReq
+        {
+            ActivityId = FestivalService.ActivityId, RequestId = 751,
+            RainbowKoiBet = new RainbowKoiBetReq { TargetPlayerId = (long)bot.Self!.Uuid },
+        });
+        Assert.Equal(0, (await Next(bot, DailyActivityService.RingAccept, CommonDailyActivityRes.Parser, r => r.RequestId == 751)).Result);
+        await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = FestivalService.Dungeon });
+        Assert.Equal(0, (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result);
+        await LoadPrivate(bot, FestivalService.Dungeon);
+
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.StartsWith("reserve-world M->W", StringComparison.Ordinal));
+    }
+
     [ClientDataFact]
     public async Task FestivalUsesAuthoredAnswerZonesAndPaysEachEntitlementOnce()
     {
