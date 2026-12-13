@@ -46,12 +46,17 @@ public sealed class LoopShards
     {
         _loop = loop;
         MapLoops = Math.Clamp(options.Value.Loops.MapLoops, 0, 64);
+        YieldHops = Enabled && options.Value.Loops.YieldHops;
         _mapsPerShard = new int[MapLoops + 1];
         if (Enabled) loop.Shards = this;
+        if (Enabled && options.Value.Loops.Threads) loop.UseLanes(MapLoops);
     }
 
     public int MapLoops { get; }
     public bool Enabled => MapLoops > 0;
+
+    /// <summary>Hops yield to the loop's queue (<see cref="LoopOptions.YieldHops"/>).</summary>
+    public bool YieldHops { get; }
 
     /// <summary>The shard the running work belongs to.</summary>
     public int Current => _current.Value ?? World;
@@ -102,15 +107,53 @@ public sealed class LoopShards
     /// <summary>Runs <paramref name="work"/> (and everything it awaits) on <paramref name="shard"/>.</summary>
     public async Task RunAsync(int shard, Func<Task> work)
     {
+        // With a lane per loop (Loops:Threads) the hop is a message to the target's lane; the caller's own await comes
+        // back to its lane through its context.
+        if (_loop.OnOtherLane(shard))
+        {
+            await _loop.HopAsync(shard, async () => { _current.Value = shard; await work(); return true; });
+            return;
+        }
+        bool hop = YieldHops && shard != Current && _loop.IsOnLoop;
+        if (hop) await Task.Yield(); // the hop is a message: other work runs before it lands
         _current.Value = shard;
         await work();
+        if (hop) await Task.Yield(); // and so is the reply
     }
 
     /// <summary>Runs <paramref name="work"/> (and everything it awaits) on <paramref name="shard"/>.</summary>
     public async Task<T> RunAsync<T>(int shard, Func<Task<T>> work)
     {
+        if (_loop.OnOtherLane(shard)) return await _loop.HopAsync(shard, () => { _current.Value = shard; return work(); });
+        bool hop = YieldHops && shard != Current && _loop.IsOnLoop;
+        if (hop) await Task.Yield();
         _current.Value = shard;
-        return await work();
+        var result = await work();
+        if (hop) await Task.Yield();
+        return result;
+    }
+
+    /// <summary>Hops a session's work may be forwarded before it runs where it landed (a session that keeps moving).</summary>
+    internal const int MaxForwards = 3;
+
+    /// <summary>
+    /// Runs <paramref name="work"/> on the loop that owns <paramref name="session"/> when it arrives there (stage E2.2): a
+    /// session that moved to another loop while the hop was queued has the work forwarded after it rather than run on the
+    /// loop it left. After <see cref="MaxForwards"/> forwards it runs where it is (and counts as touching another loop).
+    /// </summary>
+    public Task RunOnSessionAsync(GameSession session, Func<Task> work, int forwards = 0)
+    {
+        int target = ShardOf(session);
+        return RunAsync(target, () => forwards < MaxForwards && ShardOf(session) != target
+            ? RunOnSessionAsync(session, work, forwards + 1) : work());
+    }
+
+    /// <summary><see cref="RunOnSessionAsync(GameSession, Func{Task}, int)"/> with a result.</summary>
+    public Task<T> RunOnSessionAsync<T>(GameSession session, Func<Task<T>> work, int forwards = 0)
+    {
+        int target = ShardOf(session);
+        return RunAsync(target, () => forwards < MaxForwards && ShardOf(session) != target
+            ? RunOnSessionAsync(session, work, forwards + 1) : work());
     }
 
     /// <summary>Synchronous work (a map's tick) on <paramref name="shard"/> until the scope is disposed.</summary>
@@ -209,15 +252,23 @@ public sealed class LoopShards
     {
         Interlocked.Increment(ref _worldCommits);
         _commitFrom.Value = Current;
+        if (_loop.OnOtherLane(World)) return await _loop.HopAsync(World, () => { _current.Value = World; return work(); });
         _current.Value = World;
         return await work();
     }
 
     private readonly AsyncLocal<int?> _commitFrom = new();
-    private long _worldCommits, _heldHops;
+    private long _worldCommits, _heldHops, _heldHopsToWorld;
 
-    /// <summary>A hop to a session's loop under another loop's keys (<see cref="GameLoop.OnSessionAsync"/>).</summary>
-    internal void CountHeldHop() => Interlocked.Increment(ref _heldHops);
+    /// <summary>A hop to a session's loop under another loop's keys (<see cref="GameLoop.OnSessionAsync"/>). One from a
+    /// map loop to the world is counted apart too (heldHopsToWorld): with a thread per loop (stage E2.3) the map's lane
+    /// then waits on the world's with keys held, the direction the design keeps at zero. A world commit from a map loop
+    /// (<see cref="RunOnWorldAsync{T}"/>) is the same direction and is counted as worldCommits only.</summary>
+    internal void CountHeldHop(int target)
+    {
+        Interlocked.Increment(ref _heldHops);
+        if (target == World && Current != World) Interlocked.Increment(ref _heldHopsToWorld);
+    }
 
     /// <summary>The world's loop holding Realm: after the split Realm stops every map loop while it runs (E-design §3), so
     /// its work touches any loop's state in place. Only the world's loop may hold Realm, and only while the scope lasts.</summary>
@@ -302,8 +353,9 @@ public sealed class LoopShards
                 enabled = Enabled, mapLoops = MapLoops, touches = Interlocked.Read(ref _touches),
                 violations = Interlocked.Read(ref _violations), underRealm = Interlocked.Read(ref _underRealm),
                 remote = Interlocked.Read(ref _remote), worldCommits = Interlocked.Read(ref _worldCommits),
-                heldHops = Interlocked.Read(ref _heldHops),
+                heldHops = Interlocked.Read(ref _heldHops), heldHopsToWorld = Interlocked.Read(ref _heldHopsToWorld),
                 mapsPerShard = _mapsPerShard.Skip(1).ToArray(), sampleEvery = StackSampleEvery,
+                lanes = _loop.ParkStats,
                 byOrigin = _byOrigin.OrderByDescending(x => x.Value).Take(top).ToDictionary(x => x.Key, x => x.Value),
                 bySite = _bySite.OrderByDescending(x => x.Value).Take(top).ToDictionary(x => x.Key, x => x.Value),
             };
@@ -318,6 +370,7 @@ public sealed class LoopShards
             Interlocked.Exchange(ref _underRealm, 0);
             Interlocked.Exchange(ref _worldCommits, 0);
             Interlocked.Exchange(ref _heldHops, 0);
+            Interlocked.Exchange(ref _heldHopsToWorld, 0);
             Interlocked.Exchange(ref _remote, 0);
             _byOrigin.Clear();
             _bySite.Clear();

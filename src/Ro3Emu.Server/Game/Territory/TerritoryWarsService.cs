@@ -208,14 +208,14 @@ public sealed partial class TerritoryWarsService : IGameTicker, ICombatRule, ISt
         {
             EnsureLoaded();
             return _stagedState.Value is { Active: true } stage
-                ? ReferenceEquals(stage.Permit, _loop.CurrentWork) ? stage.Value : Copy(_committedState)
+                ? _loop.IsCurrentWork(stage.Permit) ? stage.Value : Copy(_committedState)
                 : _committedState;
         }
         set
         {
             if (_stagedState.Value is { Active: true } stage)
             {
-                if (!ReferenceEquals(stage.Permit, _loop.CurrentWork))
+                if (!_loop.IsCurrentWork(stage.Permit))
                     throw new InvalidOperationException("Territory stage escaped its game-loop work permit.");
                 stage.Value = value;
             }
@@ -233,7 +233,7 @@ public sealed partial class TerritoryWarsService : IGameTicker, ICombatRule, ISt
         _stagedState.Value = stage;
         // AsyncLocal assignments made by an awaited child do not flow back to its caller.
         // Establish the mutable fanout batch here, before any child publishes to recipients.
-        if (_pendingActivity.Value is not { Active: true } batch || !ReferenceEquals(batch.Permit, _loop.CurrentWork))
+        if (_pendingActivity.Value is not { Active: true } batch || !_loop.IsCurrentWork(batch.Permit))
             _pendingActivity.Value = new ActivityBatch(_loop.CurrentWork);
         return new StageLease(() => { stage.Active = false; _stagedState.Value = prior; });
     }
@@ -290,16 +290,16 @@ public sealed partial class TerritoryWarsService : IGameTicker, ICombatRule, ISt
         using var retry = owners.Retries();
         while (true)
         {
+            Task changed;
             await _gate.WaitAsync();
             try
             {
                 // A preceding pass may finish a season or quarantine one projection while this
                 // caller waits. Select participants under the gate, never retain that old key set.
-                if (owners.TryEnter(origin, MutationKeys(actor, additionalGuilds, includeParticipants), retry) is { } scope)
+                if (owners.TryEnter(origin, MutationKeys(actor, additionalGuilds, includeParticipants), retry, out changed) is { } scope)
                     return scope;
             }
             catch { _gate.Release(); throw; }
-            var changed = owners.Reservations.Changed;
             _gate.Release();
             await changed;
         }
@@ -691,14 +691,14 @@ public sealed partial class TerritoryWarsService : IGameTicker, ICombatRule, ISt
     internal void QueueActivity(GameSession s)
     {
         var batch = _pendingActivity.Value;
-        if (batch is not { Active: true } || !ReferenceEquals(batch.Permit, _loop.CurrentWork))
+        if (batch is not { Active: true } || !_loop.IsCurrentWork(batch.Permit))
             throw new InvalidOperationException("Territory activity fanout lacks its command batch.");
         if (s.Role is { } role) batch.Peers[s] = (role.Id, s.Attachment);
     }
     internal async Task FlushActivityAsync()
     {
         var batch = _pendingActivity.Value;
-        if (batch is not { Active: true } || !ReferenceEquals(batch.Permit, _loop.CurrentWork)) return;
+        if (batch is not { Active: true } || !_loop.IsCurrentWork(batch.Permit)) return;
         _pendingActivity.Value = null;
         batch.Active = false;
         bool Current(GameSession peer)

@@ -14,13 +14,15 @@ public sealed class OwnerScopeTests : IAsyncLifetime
     {
         public ConcurrentQueue<Exception> Exceptions { get; } = new();
         public ConcurrentQueue<string> Warnings { get; } = new();
+        public ConcurrentQueue<string> Debugs { get; } = new();
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel level) => level >= LogLevel.Warning;
+        public bool IsEnabled(LogLevel level) => true;
         public void Log<TState>(LogLevel level, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
             if (level >= LogLevel.Error) Exceptions.Enqueue(exception ?? new InvalidOperationException(formatter(state, exception)));
             else if (level == LogLevel.Warning) Warnings.Enqueue(formatter(state, exception));
+            else if (level == LogLevel.Debug) Debugs.Enqueue(formatter(state, exception));
         }
     }
 
@@ -34,6 +36,24 @@ public sealed class OwnerScopeTests : IAsyncLifetime
 
     public OwnerScopeTests() => _loop = new(_errors);
 
+    [Fact]
+    public async Task ADetachedWorksCancellationIsNotLoggedAsAFailure()
+    {
+        await _loop.InvokeAsync(() =>
+        {
+            _loop.TrackDetached("regeneration of a role going out", async () =>
+            {
+                await Task.Yield();
+                throw new RoleNotAdmittingException("Role 1 is not admitting new mutations.");
+            });
+            return Task.CompletedTask;
+        });
+        for (int turn = 0; turn < 500 && !_errors.Debugs.Any(m => m.Contains("was cancelled", StringComparison.Ordinal)) && _errors.Exceptions.IsEmpty; turn++)
+            await _loop.InvokeAsync(() => Task.CompletedTask);
+        Assert.Empty(_errors.Exceptions);
+        Assert.Contains(_errors.Debugs, m => m.Contains("regeneration of a role going out was cancelled", StringComparison.Ordinal));
+    }
+
     public Task InitializeAsync()
     {
         _accounts = new(Options.Create(new ServerOptions { DataDir = _directory }), loop: _loop);
@@ -45,6 +65,25 @@ public sealed class OwnerScopeTests : IAsyncLifetime
     {
         await _loop.StopAsync(default); _loop.Dispose(); _accounts.Dispose();
         Directory.Delete(_directory, recursive: true);
+    }
+
+    /// <summary>A scope entered under a world request's batch captures its own sends for that batch (OwnerNotices
+    /// CaptureNested): nothing it sets off goes out from the world's loop. A scope without the realm too.</summary>
+    [Fact]
+    public async Task AScopeUnderAWorldRequestCapturesItsSendsForTheRequest()
+    {
+        bool captured = await _loop.InvokeAsync(async () =>
+        {
+            bool nested = false;
+            await _owners.RunRuntimeAsync("request", async () =>
+            {
+                using var batch = new OwnerNotices(_owners.Current!) { CaptureNested = true };
+                using var scope = await _owners.EnterAsync("nested", ReservationKey.Role(101));
+                nested = _owners.Current?.Notices is { CaptureNested: true } notices && !ReferenceEquals(notices, batch);
+            });
+            return nested;
+        });
+        Assert.True(captured);
     }
 
     [Theory]

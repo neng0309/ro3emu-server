@@ -44,20 +44,19 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
         if (owner.Detaching is { } existing) return existing;
         lease.Cancelled = true;
         owners.BeginQuiescing(owner, lease);
-        owners.HandoverCount++;
+        owners.CountHandover();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner.Detaching = completion.Task;
         session.HandoverShard = shard;
         loop.Shards?.HandingOver(owner.RoleId, shard);
-        bool started = false;
-        // Fresh loop permit: the caller may still own Realm and must release it before awaiting this task.
-        loop.TrackDetachedOn(session, "role handover", async () =>
+        // Fresh loop permit: the caller may still own Realm and must release it before awaiting this task. Admitted,
+        // the cleanup may start later on the pinned loop (a hop), so only a refusal unpins here.
+        bool admitted = loop.TrackDetachedOn(session, "role handover", async () =>
         {
-            started = true;
             try { await FinishAsync(session, owner, lease); completion.TrySetResult(); }
             catch (Exception e) { completion.TrySetException(e); }
         });
-        if (!started)
+        if (!admitted)
         {
             session.HandoverShard = null; // a stopped loop refused it: FinishAsync will not clear the pin
             loop.Shards?.HandingOver(owner.RoleId, null);
@@ -99,11 +98,7 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
         try
         {
             PhaseForTest?.Invoke("Quiescing", session);
-            while (owner.Operations.Count != 0)
-            {
-                var changed = owner.OperationsChanged.Task;
-                await changed;
-            }
+            while (owner.OperationsPending() is { } changed) await changed;
             PhaseForTest?.Invoke("BeforeCleanup", session);
             if (BeforeCleanupForTest is { } beforeCleanup) await beforeCleanup(session);
             using (var scope = await EnterCleanupAsync(session))

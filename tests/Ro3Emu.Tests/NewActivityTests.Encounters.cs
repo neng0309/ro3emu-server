@@ -311,6 +311,45 @@ public sealed partial class NewActivityTests
         Assert.DoesNotContain(origins, o => o.Contains("training/", StringComparison.Ordinal));
     }
 
+    /// <summary>A schedule change (a new playbook) re-arms every player's activity deadline on the player's loop (stage E1.5).</summary>
+    [ClientDataFact]
+    public async Task AScheduleChangeArmsEachPlayersDeadlineOnTheirLoop()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var bot = await InWorld("SchedLoop");
+        var shards = Service<LoopShards>();
+        await Eventually(() => Session(bot).Activities.ActivitiesReady);
+        await OnLoop(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(bot)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+        var loop = Service<GameLoop>();
+        async Task<T> OnPlayersLoop<T>(Func<T> read)
+        {
+            T value = default!;
+            await loop.InvokeSharedAsync(() => loop.OnSessionAsync(Session(bot), _ => { value = read(); return Task.CompletedTask; }));
+            return value;
+        }
+        var armed = await OnPlayersLoop(() => Service<Deadlines>().ScheduledLease(Session(bot), "new-activity"));
+        // The direct (non-GM) switch, from off the loop: the schedules are re-armed by a posted pass.
+        Assert.StartsWith("Playbook", Service<SeasonService>().SetPlayBook(101));
+        // The pass goes through the world's queue to the player's loop (its own thread with Loops:Threads): work queued
+        // the same way after it runs after it.
+        await OnPlayersLoop(() => true);
+        await OnPlayersLoop(() => true);
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.Snapshot(400))));
+        Assert.DoesNotContain(snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+            o => o.Contains("InvalidateAllSchedules", StringComparison.Ordinal));
+        // The posted pass armed the deadline again (due now: the deadline's own tick may have fired it since, which arms
+        // it once more, so the lease is what tells).
+        var lease = await OnPlayersLoop(() => Service<Deadlines>().ScheduledLease(Session(bot), "new-activity"));
+        Assert.NotNull(lease);
+        Assert.NotEqual(armed, lease);
+    }
+
     /// <summary>
     /// The festival's round is realm state (stage E1.5): a bet and an entry from a map's loop take its keys on the
     /// world's loop, and the entry's scene change stays on the member's loop.

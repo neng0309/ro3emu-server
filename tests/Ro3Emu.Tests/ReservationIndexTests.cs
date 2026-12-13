@@ -11,6 +11,79 @@ public sealed class ReservationIndexTests
         public override long GetTimestamp() => 1_000_000; // no realm priority ever comes due
     }
 
+    /// <summary>Stage E2.3: the loop's lanes reserve from their own threads. One key contended by eight threads is held
+    /// by one operation at a time, and every waiter is woken by a release, even one that lands between its refused try
+    /// and its wait (<see cref="ReservationCoordinator.TryReserveOrWait"/>).</summary>
+    [Fact]
+    public async Task OneKeyContendedFromSeveralThreadsIsHeldByOneAtATimeAndWakesEveryWaiter()
+    {
+        var reservations = new ReservationCoordinator(new FrozenClock());
+        ReservationKey[] key = [ReservationKey.Role(7)];
+        long next = 0;
+        int inside = 0, overlaps = 0;
+        var workers = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            for (int i = 0; i < 2_000; i++)
+            {
+                long operation = Interlocked.Increment(ref next);
+                while (reservations.TryReserveOrWait(operation, key) is { } released) await released;
+                if (Interlocked.Increment(ref inside) != 1) Interlocked.Increment(ref overlaps);
+                Interlocked.Decrement(ref inside);
+                reservations.Release(operation);
+            }
+        })).ToArray();
+        await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(0, overlaps);
+        Assert.Equal(0, reservations.Active);
+    }
+
+    /// <summary>A one-shot writer refused only by a reader marks the entity, and the refusal drops the mark with a
+    /// signal. The wake-up it gets must come after that signal: an already completed one made a caller retry inline
+    /// on the loop forever while the reader it waited for could never run to release.</summary>
+    [Fact]
+    public void AOneShotWriterRefusedByAReaderWaitsForTheReadersRelease()
+    {
+        var reservations = new ReservationCoordinator(new FrozenClock());
+        Assert.True(reservations.TryReserve(1, [ReservationKey.SharedEntity("market", "9")]));
+        for (long attempt = 2; attempt < 5; attempt++)
+        {
+            var released = reservations.TryReserveOrAbandon(attempt, [ReservationKey.Entity("market", "9")]);
+            Assert.NotNull(released);
+            Assert.False(released.IsCompleted);
+            if (attempt == 4)
+            {
+                reservations.Release(1);
+                Assert.True(released.IsCompleted);
+            }
+        }
+        Assert.Equal(0, reservations.WaitingWriters);
+    }
+
+    /// <summary>Stage E2.3: operations finish on one role owner from several loop threads while its handover waits for
+    /// them on another (<see cref="RoleOwner.OperationsPending"/>). Every finish lands, and the waiter wakes once the last
+    /// one finishes. A stress test of finishing and waking only; it does not drive Pin.</summary>
+    [Fact]
+    public async Task OperationsFinishingOnSeveralThreadsWakeTheHandoverWaitingForThem()
+    {
+        var owner = new RoleOwner(7, 1);
+        lock (owner.Sync) owner.Operations.Add(0); // held until the workers are done
+        var handover = Task.Run(async () => { while (owner.OperationsPending() is { } changed) await changed; });
+        var workers = Enumerable.Range(1, 8).Select(worker => Task.Run(() =>
+        {
+            for (long i = 0; i < 50_000; i++)
+            {
+                long operation = worker * 1_000_000L + i;
+                lock (owner.Sync) owner.Operations.Add(operation);
+                owner.OperationFinished(operation);
+            }
+        })).ToArray();
+        await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.False(handover.IsCompleted);
+        owner.OperationFinished(0);
+        await handover.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Null(owner.OperationsPending());
+    }
+
     [Fact]
     public void IndexedAdmissionMatchesAScanOfEveryHeldKey()
     {

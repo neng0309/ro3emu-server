@@ -36,7 +36,7 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
         this._data = data;
         this._loop = loop;
         this._log = log;
-        _tickNowMs = loop.NowMs;
+        _tickNow = new(loop, () => new(loop.NowMs));
         _spawns = new(loop, () => []);
         _surround = new(loop, () => new());
         world.UnitRemoved.Add(unit =>
@@ -71,7 +71,8 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
     /// <summary>The chase stops this share of the attack range away from the target.</summary>
     private const float ApproachShare = 0.8f;
 
-    private readonly Dictionary<int, MonsterTemplate?> _templates = [];
+    // Data caches every map loop reads (stage E2: from its own thread); one template per NPC.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, MonsterTemplate?> _templates = [];
     private sealed class SpawnState
     {
         public bool InitialSpawned;
@@ -88,8 +89,8 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
     private readonly ShardLocal<Dictionary<RuntimeMapKey, SpawnState>> _spawns;
 
     private Dictionary<RuntimeMapKey, SpawnState> SpawnsOf(RuntimeMapKey runtime) => _spawns.ForMap(runtime.WorldScene);
-    private readonly Random _random = new();
-    private long _serial;
+    private readonly Random _random = Random.Shared; // thread-safe: map loops roll on their own threads (E2)
+    private long _serial; // the map loops spawn from their own threads (E2)
 
     /// <summary>Set by CombatService: a monster's attack on its target (the brain decides when).</summary>
     public Func<MonsterUnit, GameSession, Task>? Attack { get; set; }
@@ -99,11 +100,10 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
 
     public MonsterTemplate? Template(int npcId)
     {
-        if (!_templates.TryGetValue(npcId, out var t)) _templates[npcId] = t = Build(npcId, machine: false);
-        return t;
+        return _templates.TryGetValue(npcId, out var t) ? t : _templates.GetOrAdd(npcId, Build(npcId, machine: false));
     }
 
-    private readonly Dictionary<int, MonsterTemplate?> _machineTemplates = [];
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, MonsterTemplate?> _machineTemplates = [];
 
     /// <summary>
     /// A siege war machine's stats: the cannons and vehicles are NPCConfig _iNPCType 2 rows (sub types 102 and 103), whose
@@ -112,8 +112,7 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
     /// </summary>
     public MonsterTemplate? MachineTemplate(int npcId)
     {
-        if (!_machineTemplates.TryGetValue(npcId, out var t)) _machineTemplates[npcId] = t = Build(npcId, machine: true);
-        return t;
+        return _machineTemplates.TryGetValue(npcId, out var t) ? t : _machineTemplates.GetOrAdd(npcId, Build(npcId, machine: true));
     }
 
     /// <summary>
@@ -289,7 +288,7 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
         var pos = map.Standable(map.Grounded(new MapPoint(point.X, point.Y, point.Z, point.Face)));
         var monster = new MonsterUnit
         {
-            Uid = UidBase | ++_serial,
+            Uid = UidBase | Interlocked.Increment(ref _serial),
             SceneEntry = runtime.SceneEntry, RuntimeMap = runtime,
             X = pos.X, Y = pos.Y, Z = pos.Z, Face = point.Face,
             Template = template,
@@ -324,20 +323,19 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
         state.Deadlines.Add((_loop.Now + delay, work));
 
     /// <summary>Owned deadlines can be dropped immediately when a runtime retires.</summary>
-    // MonsterService.Tick(GameTime) stamps it once per loop tick for the dormant path of the map ticks.
-    private long _tickNowMs;
+    // Each loop's step stamps its own once per tick for the dormant path of its map ticks (Loops:Threads steps the loops
+    // at once).
+    private readonly ShardLocal<System.Runtime.CompilerServices.StrongBox<long>> _tickNow;
+    private long TickNowMs => _tickNow[_loop.Shards?.Current ?? LoopShards.World].Value;
 
     public TimeSpan Interval => TimeSpan.Zero;
 
-    public void Tick(GameTime time)
-    {
-        _tickNowMs = NowMs;
-        _loop.TickShards(this, time);
-    }
+    public void Tick(GameTime time) => _loop.TickShards(this, time);
 
     /// <summary>Each loop runs the due deadlines of its own lines.</summary>
     public void Tick(GameTime time, ShardView shard)
     {
+        _tickNow[shard.Shard].Value = NowMs;
         // The capture of each state lives in RunDue: a lambda over the loop variable here allocated a closure for
         // every spawn state on every tick, due or not.
         List<(RuntimeMapKey, SpawnState)>? ready = null;
@@ -418,7 +416,7 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
             var pos = grounded ? map.Grounded(at) : at;
             var monster = new MonsterUnit
             {
-                Uid = UidBase | ++_serial, SceneEntry = runtime.SceneEntry, RuntimeMap = runtime,
+                Uid = UidBase | Interlocked.Increment(ref _serial), SceneEntry = runtime.SceneEntry, RuntimeMap = runtime,
                 InstanceId = runtime.Kind == RuntimeMapKind.PublicLine ? 0 : runtime.Id,
                 X = pos.X, Y = pos.Y, Z = pos.Z, Face = at.Face, Template = template,
                 Group = new SpawnGroup(-1, false, 1, 0, [], [point]), Home = point, Hp = template.MaxHp, BornTimeMs = NowMs,
@@ -488,7 +486,7 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
         {
             // Nothing below acts for it: only the roam clock runs, as it would (see the end of this method). It reads
             // the loop tick's time: a clock read per monster was half the cost of a map nobody is on.
-            if (_tickNowMs >= monster.NextRoamMs && !monster.Dead && monster.Hp > 0 && monster.Template.RoamDistance > 0) ScheduleRoam(monster, _tickNowMs);
+            if (TickNowMs >= monster.NextRoamMs && !monster.Dead && monster.Hp > 0 && monster.Template.RoamDistance > 0) ScheduleRoam(monster, TickNowMs);
             return;
         }
         if (monster.RuntimeMap.Kind == RuntimeMapKind.PublicLine
@@ -572,7 +570,7 @@ public sealed partial class MonsterService : IMonsterBrain, IShardTicker
     /// cost; staggered by uid, a quarter of the monsters look on each tick and a player is noticed within 200 ms.</summary>
     private const int LookEveryTicks = 4;
 
-    private bool LooksAround(MonsterUnit m) => (_tickNowMs / 50 + m.Uid) % LookEveryTicks == 0;
+    private bool LooksAround(MonsterUnit m) => (TickNowMs / 50 + m.Uid) % LookEveryTicks == 0;
 
     /// <summary>Moves the roam clock on when it is due; true when the monster may roam now.</summary>
     private bool ScheduleRoam(MonsterUnit m, long now)

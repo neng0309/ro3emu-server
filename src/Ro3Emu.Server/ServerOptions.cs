@@ -437,6 +437,20 @@ public sealed class LoopOptions
 {
     /// <summary>Logical map loops; 0 (default) turns the accounting off. Accepted from 0 to 64.</summary>
     public int MapLoops { get; set; }
+
+    /// <summary>
+    /// Stage E2.0, for tests and soaks: a hop to another logical loop yields to the loop's queue on its way there and on its
+    /// way back, as a message between threads would, so other work runs between the hop's queueing, its work and the
+    /// caller's continuation. Off (default) a hop runs inline. Only with <see cref="MapLoops"/> above 0.
+    /// </summary>
+    public bool YieldHops { get; set; }
+
+    /// <summary>
+    /// Stage E2.3: each map loop runs on a thread of its own besides the world's (GameLoop lanes); a hop to another loop is
+    /// a message to its thread. Off (default) one thread runs every logical loop. Only with <see cref="MapLoops"/> above 0.
+    /// Experimental until stage E2.3's gate (re/arch-review-2026-12-01/E2.3-threads.md).
+    /// </summary>
+    public bool Threads { get; set; }
 }
 
 /// <summary>
