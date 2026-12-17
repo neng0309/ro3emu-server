@@ -53,6 +53,12 @@ Open TCP `5380`, `20000` and `33100`, and the voice port if you turn voice on wi
 - **Overhead guild names and emblems on all maps** (off by default, as in the client): `Ro3Emu__GuildOverheadAllMaps=true`
   lifts the client's 3-map limit so overhead guild names and emblems appear on every map instead of only the three
   configured maps.
+- **Weekly Activity** (not the original game, off by default): `Ro3Emu__WeeklyActivity=true` lets the To-Do panel's
+  Activity build up over the week and reset on Monday 05:00; its five boxes need seven times their table score (140 to
+  700) and are claimed once a week, and the Bonus Time bank holds two weeks of the daily 60 minutes (840). Only for a
+  client modified to show the week: the original client shows the boxes at 20 to 100 and would offer boxes the server
+  then refuses. Switch it at a Monday reset: Activity gathered before the switch carries over until the next reset of
+  the new period, and that reset settles the unclaimed boxes at the new period's scores.
 - **Faster recovery while meditating** (not the original game, off by default): `Ro3Emu__MeditationRecoveryPercent=300`
   makes a player meditating out of combat (the Meditate emote) recover 300% of its normal HP and SP per 5 s tick. The
   client gives meditation no recovery of its own; accepted values are 100 (the original) to 1000.
@@ -135,9 +141,9 @@ Open TCP `5380`, `20000` and `33100`, and the voice port if you turn voice on wi
   fall inside a measurement window; UTC stays the machine's. `Ro3Emu__Testing__VerifyStatsCache=true` is for the test suite:
   it rebuilds every reused stat sheet to check it, which costs a full build per use.
 - **Field-kill checkpoints** (on by default): an ordinary field kill's stackable drops, currencies and EXP are kept in
-  memory and written per player about every 10 s in one receipt, instead of a database write per kill, which cuts the
-  writer's work by about three quarters on a busy realm. A crash (power loss, a killed process) can lose those last
-  seconds of farming; a normal stop, an update and every trade, award and logout write them first.
+  memory and written per player about once a minute in one receipt, instead of a database write per kill, which cuts the
+  writer's work by about three quarters on a busy realm. A crash (power loss, a killed process) can lose up to the last
+  80 s of farming; a normal stop, an update and every trade, award and logout write them first.
   `Ro3Emu__FieldKillCheckpoint__Enabled=false` writes every kill on its own again.
 - **One session per account:** a second login takes over from the first. The client runs one instance per PC;
   `Ro3Emu.BotCli` can stand in for extra players when you test alone.

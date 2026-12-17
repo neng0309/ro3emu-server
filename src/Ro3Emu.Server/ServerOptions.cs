@@ -85,6 +85,16 @@ public sealed class ServerOptions
     public bool GuildOverheadAllMaps { get; set; }
 
     /// <summary>
+    /// The To-Do panel's Activity (item 5) builds up over the game week and resets on Monday 05:00, with its five
+    /// boxes (GenericStageRewardsConfig type 7) at seven times their _iScore and claimable once a week, and a Bonus Time
+    /// bank of two weeks of daily allowance (DailyActivityService, WildAfkService). Off by default: the client data has
+    /// no weekly mode (UI_Sys_ActivityCalenderWidgetCtrl reads the type-7 rows' _iScore as they are, the bar caps at
+    /// PublicMaxActivityLevel 120 and Localization_en says Bonus Time is restored daily). The emulator's own choice for a
+    /// client modified to show the week (inferred: 140-700 and 840 minutes are such a client's figures, not the tables').
+    /// </summary>
+    public bool WeeklyActivity { get; set; }
+
+    /// <summary>
     /// The zlib level of everything the gates send. Fastest by default: on the test server (60 fighters, 2.12) it took
     /// 17% less process CPU than Optimal for 16% more outbound traffic, the game loop unchanged (the deflate runs on the
     /// connections' writers). A host that pays for its traffic sets Optimal or SmallestSize; the client inflates any level.
@@ -902,8 +912,10 @@ public sealed class PartyExpShareOptions
 public sealed class FieldKillCheckpointOptions
 {
     public bool Enabled { get; set; } = true;
-    /// <summary>A role's deferred kills are written this long after the first of them.</summary>
-    public int IntervalMs { get; set; } = 10_000;
+    /// <summary>A role's deferred kills are written this long after the first of them (60 s, inferred; server tuning). Each
+    /// checkpoint is a receipt of about 2.5 KB: at 10 s a farming realm of 300 wrote about 0.66M of them a day (soak, 13-15.12),
+    /// most of its database; a crash loses at most this window plus <see cref="OverdueMs"/> of field gains.</summary>
+    public int IntervalMs { get; set; } = 60_000;
     /// <summary>... or once this many kills are waiting.</summary>
     public int MaxKills { get; set; } = 200;
     /// <summary>A checkpoint not settled this long after it was due stops further deferral for the role until it is.</summary>
