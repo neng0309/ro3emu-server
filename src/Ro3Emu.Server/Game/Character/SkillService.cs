@@ -40,6 +40,10 @@ public sealed partial class SkillService
     /// <summary>A flying mount's take-off/landing pair; JoyStickSkillNormalMixin shows them from
     /// whellSkills[SkillWheelMount1/2] only, so without this the HUD never offers the buttons.</summary>
     internal Func<GameSession, (SkillWheelSlot Up, SkillWheelSlot Down)?>? MountFlyWheel { get; set; }
+    /// <summary>An event's interaction skill (Mock Battle's battlefield skill): UI_Sys_MainRoleSkillWidgetCtrl._onSkillSlotModify
+    /// shows only the whellSkills entries with isInteraction (via LC_System_Skill.m_kJoystickSkillList), so a skill sent
+    /// in SkillSlotModify alone never gets a button.</summary>
+    internal Func<GameSession, (int Slot, SkillWheelSlot Skill)?>? InteractionWheel { get; set; }
 
     public SkillService(GameData data, CharacterService character, RoleStore roles, TimeProvider clock, ILogger<SkillService> log)
     {
@@ -676,7 +680,23 @@ public sealed partial class SkillService
         var state = Build(session);
         ApplyCurrentAttack(session, state);
         ApplyFollowUps(session, state);
+        ApplyDungeonSkills(session, state);
+        // Sent, never saved: the held interaction skill lasts only as long as the event holds it.
+        if (state.SkillWheel != null && InteractionWheel?.Invoke(session) is { } held) state.SkillWheel.WhellSkills[held.Slot] = held.Skill;
         return state;
+    }
+
+    /// <summary>
+    /// The lent skills (<see cref="SessionCombatState.DungeonSkills"/>) as SkillWheel.dungeonSkills. LC_System_Skill
+    /// puts each entry with a skillConfigId, whatever its key, in SkillWheelMount1 / SkillWheelMount2, two at most, and
+    /// skips a slot a flying mount's skill holds; CombatService.GrantedSkill lets their casts through.
+    /// </summary>
+    private static void ApplyDungeonSkills(GameSession session, DBSkillData state)
+    {
+        if (state.SkillWheel == null) return;
+        int key = 0;
+        foreach (int skill in session.Combat.DungeonSkills)
+            state.SkillWheel.DungeonSkills[++key] = new SkillWheelSlot { SkillConfigId = skill, Enable = true };
     }
 
     public async Task SyncAsync(GameSession session)

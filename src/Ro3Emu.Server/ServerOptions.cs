@@ -37,6 +37,10 @@ public sealed class ServerOptions
     /// <summary>The voice relay serves whenever a port is set (the stream is sealed, so off loopback too).</summary>
     public bool VoiceServed() => Voice.Port > 0;
 
+    /// <summary>The game's time zone, an IANA id such as Europe/Warsaw: the 05:00 daily reset, the week and every event
+    /// schedule turn by it. Empty: the machine's own zone. The client shows schedules in the player's own PC zone.</summary>
+    public string? TimeZone { get; set; }
+
     public int HttpPort { get; set; } = 5380;
 
     public int MicroGatePort { get; set; } = 20000;
@@ -71,6 +75,16 @@ public sealed class ServerOptions
     /// model effect), and its only follower, PendantType.PetFollow, has no PendantConfig row while LC_PetHelper.IsFollowPet
     /// returns false. The projection is (inferred), kept for an operator who wants the pet visible.</summary>
     public bool PetWorldFollower { get; set; }
+
+    /// <summary>A battle mount rider (Peco Peco, dragon, gryphon, Madogear, wolf) who dies is put back on it when revived
+    /// (MountService.RemountAfterReviveAsync). Off by default: a dead rider is taken off its mount and calling it
+    /// again is left to the player; this is the emulator's own addition for an operator who wants it.</summary>
+    public bool RemountBattleMountOnRevive { get; set; }
+
+    /// <summary>Bonus Time a player switched off with time left stays off across the 05:00 reset (WildAfkService.Restore);
+    /// a switch that is off because the time ran out is still turned on. Off by default: the client's UIWords 37014 says
+    /// the switch "will automatically reactivate at 5:00 the next day"; this is the emulator's own addition.</summary>
+    public bool BonusTimeKeepsSwitchOff { get; set; }
 
     /// <summary>An optional night look (NightCycleService, docs/systems/night-cycle.md): each player's client draws a dark
     /// layer over the world by the PC clock (dusk 17-19, night 19-05, dawn 05-06), in towns and fields only. Off by default:
@@ -323,6 +337,15 @@ public sealed class ServerOptions
     /// "Guild membership reaches ${1}" requirement, inferred). A small realm or a test can lower it.
     /// </summary>
     public int? GuildLeagueMinMembers { get; set; }
+
+    /// <summary>Turns the Guild League off: no draw, no letters, the ladder unchanged; a tournament under way stops after the
+    /// matches already fought are rewarded. Default false, the original calendar. Turned off again, the League wakes at the
+    /// next tournament's registration.</summary>
+    public bool GuildLeagueAsleep { get; set; }
+
+    /// <summary>With fewer registered guilds than this the Guild League sleeps the same way until the next registration.
+    /// 0 = never.</summary>
+    public int GuildLeagueMinGuilds { get; set; }
 
     /// <summary>
     /// Seconds an in-game role stays in the world after its game socket drops, waiting for the client's silent
@@ -877,6 +900,11 @@ public sealed class OpenContentOptions
     /// absolute dates. Each repeat is its own territory season (TerritoryWarsClock.Epoch), so rewards settle every cycle.
     /// </summary>
     public int TerritoryWarCycleDays { get; set; } = 14;
+
+    /// <summary>Turns the Territory War off: no battle stage ever opens (the client's "ended" stage 99). The seasons go on
+    /// turning; bids still held are not settled, so the next one refunds them. A round already settled before the switch
+    /// keeps its winners' bids. Set it between seasons.</summary>
+    public bool TerritoryWarAsleep { get; set; }
 
     public bool Perpetual(long timeLimitId) => Enabled && PerpetualWindows && !KeepTimeLimits.Contains(timeLimitId);
     public bool PerpetualAbsoluteWindow(long timeLimitId) => Enabled && PerpetualWindows && PerpetualAbsolute.Contains(timeLimitId);

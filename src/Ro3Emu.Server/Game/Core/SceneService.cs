@@ -621,26 +621,45 @@ public sealed partial class SceneService(
     public async Task TeleportInMapAsync(GameSession s, MapPoint at)
     {
         if (worldData.Map(s.SceneEntry) is { } map) at = map.Grounded(at);
+        await PlaceAsync(s, at, MovesOnSurface(s.SceneEntry) ? MovementTransitionType.MoveTransResetPos : MovementTransitionType.MoveTransForceTeleport,
+            toViewers: false);
+    }
+
+    /// <summary>
+    /// A leap onto or off a wall to <paramref name="at"/>, already grounded by the caller (MoveTransJumpWall).
+    /// LC_Scene_Sync._onMovementChange reads only uid, transType, movementInfo.pos and .face; _syncUnitMoveState plays
+    /// the leap from them with PublicParamConfig JumpUpWallData when pos.y is above the unit, else JumpDownWallData
+    /// (initVelocity [1]/100, gravity -[2], effects [3..5], audio [6]/[7]). Viewers get the same leap.
+    /// </summary>
+    public Task JumpWallAsync(GameSession s, MapPoint at) =>
+        PlaceAsync(s, at, MovementTransitionType.MoveTransJumpWall, toViewers: true);
+
+    private async Task PlaceAsync(GameSession s, MapPoint at, MovementTransitionType transition, bool toViewers)
+    {
         var pos = new Vec3 { X = at.X, Y = at.Y, Z = at.Z };
-        await s.SendGameAsync(GameAoiSink.MovementChange, new MovementChangeNtf
+        var notify = new MovementChangeNtf
         {
-            Uid = s.Role!.Id,
-            TransType = MovesOnSurface(s.SceneEntry) ? MovementTransitionType.MoveTransResetPos : MovementTransitionType.MoveTransForceTeleport,
+            Uid = s.Role!.Id, TransType = transition,
             MovementInfo = new MovementInfo { Pos = pos, Face = at.Face, ServerTime = clock.GetUtcNow().ToUnixTimeMilliseconds() },
-        });
+        };
+        await s.SendGameAsync(GameAoiSink.MovementChange, notify);
         s.ClearCarryIfSuperseded(pos, StandStill);
         s.WorldState.PreviousPosition = s.Position;
         s.Position = pos;
         s.Face = at.Face;
         s.WorldState.LastWalkUtc = clock.GetUtcNow().UtcDateTime;
         s.WorldState.Walking = false;
-        await world.MoveAsync(s, new WalkReq { Pos = pos, Face = at.Face, BStop = true, SpeedRate = 1 }, forceTeleport: true);
+        await world.MoveAsync(s, new WalkReq { Pos = pos, Face = at.Face, BStop = true, SpeedRate = 1 }, forceTeleport: true,
+            movement: toViewers ? notify : null);
         if (AfterTeleport != null) await AfterTeleport(s);
     }
 
     /// <summary>Set by TerritoryWarsService: whether a walk from a point to another crosses an air wall its dungeon has
     /// switched on (dungeon var 133); the nav grid does not hold them.</summary>
     public Func<GameSession, Vec3, Vec3, bool>? WalkBlocked { get; set; }
+
+    /// <summary>Set by CasualBattleService: whether a walk crosses a standing preparation wall of the Mock Battle.</summary>
+    internal Func<GameSession, Vec3, Vec3, bool>? CampWalkBlocked { get; set; }
 
     /// <summary>Set by TerritoryWarsService: whether a walk crosses something the nav grid does not hold that carries it
     /// over blocked cells (a siege ladder against the city wall); such a walk is not held to the grid.</summary>

@@ -31,6 +31,7 @@ public sealed partial class WildAfkService : IShardTicker
     private readonly FunctionService _functions;
     private readonly TaskService _tasks;
     private readonly DailyActivityService _daily;
+    private readonly ServerOptions _options;
     private readonly World _world;
     private readonly GameLoop _loop;
     private readonly Persistence.WildAfkPersistence _lazySave;
@@ -75,8 +76,9 @@ public sealed partial class WildAfkService : IShardTicker
 
     public WildAfkService(GameData data, RoleStore roles, FunctionService functions, TaskService tasks, DailyActivityService daily,
         World world, GameLoop loop, SceneService scene, CombatService combat, RewardService rewards,
-        Persistence.WildAfkPersistence lazySave)
+        Persistence.WildAfkPersistence lazySave, Microsoft.Extensions.Options.IOptions<ServerOptions> options)
     {
+        _options = options.Value;
         this._lazySave = lazySave;
         this._data = data;
         this._roles = roles;
@@ -149,7 +151,10 @@ public sealed partial class WildAfkService : IShardTicker
     // Only the player's own map: this runs every second per auto-battling player and several times per kill, and each call
     // walked every unit of the map (about a quarter of the loop's working time at 200 players). The players an MVP or boss targets are
     // collected once per map per tick instead: a target taken within the same 50 ms tick counts from the next one.
-    internal bool MvpAggro(GameSession s) => MvpTargets(s.WorldScene).Contains(s);
+    // A reconcile posted on the player's loop can run after the player left for a map of another loop: that map's targets
+    // are its own loop's (read from here they raced its ticks, a soak 17.12), and the next second's reconcile runs there.
+    internal bool MvpAggro(GameSession s) => (_loop.Shards is not { Enabled: true } shards || shards.Current == shards.ShardOf(s.WorldScene))
+        && MvpTargets(s.WorldScene).Contains(s);
 
     // Cleared when the tick moves on, so a set never keeps a session (or a map nobody visits) past its tick. Kept by the
     // loop of each map (stage E1.3): a loop walks only its own maps' units.
@@ -288,11 +293,14 @@ public sealed partial class WildAfkService : IShardTicker
         var previous = LocalDate(state.DailyEpoch);
         var current = LocalDate(epoch);
         long days = Math.Max(1, (current - previous).Days);
+        // Ro3Emu:BonusTimeKeepsSwitchOff (not original): a switch the player turned off with time left stays off; one
+        // that is off because the time ran out is turned on as UIWords 37014 says.
+        bool stayOff = _options.BonusTimeKeepsSwitchOff && !state.Info.IsHighMagnification && state.Info.HighMultiplierTimeSeconds > 0;
         state.Info.HighMultiplierTimeSeconds = Math.Min(CapSeconds, state.Info.HighMultiplierTimeSeconds + days * DailySeconds);
         state.Info.TodayKillCount = 0;
         state.ConsumedTodaySeconds = 0;
-        state.Info.IsHighMagnification = true;
-        state.Info.IsSuspended = true;
+        state.Info.IsHighMagnification = !stayOff;
+        state.Info.IsSuspended = !stayOff;
         state.DailyEpoch = epoch;
         // Cumulative snapshots must not go backwards when old dated records are pruned (IncomeWidget subtracts them).
         int keep = (int)Math.Max(1, (Data.Config.PublicParams.Of(_data).OnHookRecordLimit ?? 8));

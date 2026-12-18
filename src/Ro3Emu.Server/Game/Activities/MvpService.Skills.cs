@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Romsg;
 using Ro3Emu.Server.Data;
+using Ro3Emu.Server.Data.Config;
 using Ro3Emu.Server.Maps;
 
 namespace Ro3Emu.Server.Game;
@@ -63,7 +64,7 @@ public sealed partial class MvpService
     private const int SummonCount = 3;        // descriptions: "summons three", 10110300447 @{1} = 3
     private const int SelfDestructBuff = 5002801; // BuffConfig "Summoned Unit Self-Destruct", its born time is the life
     private const int DefaultMinionLifeMs = 15_000;
-    private const long FieldUidBase = 1L << 55;
+    private const long FieldUidBase = (1L << 52) | (1L << 48); // below 2^53, see DungeonService.SceneActorUidBase
     private long _fieldSerial;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, IReadOnlyList<BossSkillPlan>> _plans = []; // shared by the map loops
     private HashSet<int>? _frenzyNpcs;
@@ -361,10 +362,24 @@ public sealed partial class MvpService
         foreach (var (buff, ms, chance) in BornBuffs(npcRow))
         {
             if (unit.Dead || _random.Next(10000) >= chance) continue;
-            if (ms < 0) await _buffs.AddPermanentAsync(unit, buff, unit.Uid);
+            if (ms < 0 || ms == 0 && PermanentAtZero(unit, buff)) await _buffs.AddPermanentAsync(unit, buff, unit.Uid);
             else await _buffs.AddSupportAsync(unit, buff, ms, unit.Uid);
         }
     }
+
+    /// <summary>The siege's castle units whose born buffs are written with duration 0: the Siege Ladders 4900000 and
+    /// 4900012, the Battering Ram 4900002 and the City Gate 4900005 (NpcLevelPointRespawnConfig of 2230101).</summary>
+    private static readonly HashSet<int> SiegeZeroDurationBorn = [4900000, 4900002, 4900005, 4900012];
+
+    /// <summary>
+    /// A born buff written with duration 0 whose BuffConfig _iTime is -1 lasts as its row says: for ever. The Battering
+    /// Ram's 4900301 [4900301, 0, 1, 10000] (BuffBehaviorConfig fx_gvg_rangecircle_green) is the circle its pushers stand
+    /// in; AddSupportAsync's 60 s default took it from the client during Prepare (300 s), and every later viewer's 31037
+    /// left it out. (inferred) Limited to the siege units: the Guild League guards 4800014-4800018 write the same
+    /// [4801901, 0, ...] pattern on a stat buff, left as it was until checked.
+    /// </summary>
+    private bool PermanentAtZero(MonsterUnit unit, int buff) =>
+        SiegeZeroDurationBorn.Contains(unit.Template.NpcId) && BuffConfig.Get(_data, buff) is { Time: -1 };
 
     internal async Task CastForTest(MonsterUnit boss, int skill)
     {

@@ -53,6 +53,12 @@ Open TCP `5380`, `20000` and `33100`, and the voice port if you turn voice on wi
 - **Overhead guild names and emblems on all maps** (off by default, as in the client): `Ro3Emu__GuildOverheadAllMaps=true`
   lifts the client's 3-map limit so overhead guild names and emblems appear on every map instead of only the three
   configured maps.
+- **Back on the battle mount after reviving** (not the original game, off by default):
+  `Ro3Emu__RemountBattleMountOnRevive=true` puts a rider who died on a battle mount (Peco Peco, dragon, gryphon,
+  Madogear, wolf) back on it when revived, where it may still ride. In the original a revived rider stands on foot.
+- **Bonus Time stays off across the daily reset** (not the original game, off by default):
+  `Ro3Emu__BonusTimeKeepsSwitchOff=true` keeps Bonus Time off at 05:00 for a player who switched it off with time left,
+  so an overnight auto-battle does not spend the new hour. A switch that is off because the time ran out still turns on.
 - **Weekly Activity** (not the original game, off by default): `Ro3Emu__WeeklyActivity=true` lets the To-Do panel's
   Activity build up over the week and reset on Monday 05:00; its five boxes need seven times their table score (140 to
   700) and are claimed once a week, and the Bonus Time bank holds two weeks of the daily 60 minutes (840). Only for a
@@ -82,7 +88,7 @@ Open TCP `5380`, `20000` and `33100`, and the voice port if you turn voice on wi
   kind. `Ro3Emu__Backup__Keep`, `Ro3Emu__Backup__IntervalHours` and `Ro3Emu__Backup__Uncompressed` (or `Backup` under
   `Ro3Emu` in `appsettings.json`) change the three numbers; `Uncompressed` equal to `Keep` compresses nothing, and `0`
   compresses every scheduled copy right after its check (a copy made for an update or from the panel stays plain).
-  `Ro3Emu__Backup__AtHour` (0-23, local time; default `-1`) makes the scheduled copy once a day at that hour instead.
+  `Ro3Emu__Backup__AtHour` (0-23, the machine's local time; default `-1`) makes the scheduled copy once a day at that hour instead.
   A backup leaves 1 GB free for the live database (`Ro3Emu__Backup__ReserveMegabytes`): when the disk is short it removes
   the oldest copies (never the newest two), or skips the backup and logs it as critical. `Ro3Emu__Backup__MaxTotalMegabytes`
   (default `0`, unlimited) caps the total size of completed backups in `data/backups/` by pruning the oldest copies past
@@ -95,6 +101,12 @@ Open TCP `5380`, `20000` and `33100`, and the voice port if you turn voice on wi
 - **Writer cache:** the database writer keeps a 256 MB SQLite page cache (`Ro3Emu__WriterCacheMegabytes`). On a realm of
   several GB a smaller one misses on the receipt, ledger and item indexes, and every miss is a disk read inside a write
   that other saves wait behind. `/ro3emu/metrics` shows where the writer spends its time (`database.routedAccess.writerByLabel`).
+- **Time zone:** the 05:00 daily reset, the week and every event schedule run in the server machine's time zone. To run
+  them in another one without changing the machine's, set `Ro3Emu__TimeZone` to an IANA id (`Europe/Warsaw`,
+  `America/New_York`; on Linux the `tzdata` package must be installed); an unknown id stops the start. Pick your players'
+  zone: the client works out event windows itself in its PC's zone (`LC_TimeLimitHelper`, `os.date`), so a player in
+  another zone sees them open and close shifted by the difference. Set it before the realm opens: changing it on a live
+  realm moves the reset hour, and a day can reset twice. `Ro3Emu__Testing__LocalUtcOffsetMinutes`, when set, wins over it.
 - **Loop profile in the log:** every 10 minutes (`Ro3Emu__LoopProfileLogMinutes`, `0` off) the server logs where the game
   loop spent that interval: busy share, tick p50/p99, overruns, CPU, gen2 GC and memory, then the tickers, messages and
   work items (await continuations and posted work, by the method they run) that took the most loop time, and the loop's
