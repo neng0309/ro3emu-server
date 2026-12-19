@@ -14,7 +14,7 @@ using Ro3Emu.Server.Game.Ownership;
 
 namespace Ro3Emu.Tests;
 
-public sealed class GuildChallengeTests : IAsyncLifetime
+public sealed partial class GuildChallengeTests : IAsyncLifetime
 {
     private readonly string _dataDir = Path.Combine(Path.GetTempPath(), "ro3emu-guild-challenge-" + Guid.NewGuid().ToString("N"));
     private readonly ManualClock _clock = new(new DateTimeOffset(2026, 10, 9, 9, 0, 0, TimeSpan.FromHours(2)));
@@ -144,16 +144,18 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = scene });
         return (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result;
     }
-    private static async Task<long> Load(BotClient bot, long scene = 3011130)
+    private static async Task<long> Load(BotClient bot, long scene = 3011130, int stage = 0)
     {
         var change = await Next(bot, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser, r => r.SceneEntry == scene);
         Assert.NotEqual(scene, change.SceneID);
         await bot.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = scene });
         Assert.Equal(0, (await Next(bot, MsgId.SceneLoaded, SceneLoadedResp.Parser, r => r.SceneId == scene)).Result);
         var snapshot = await Next(bot, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, r => r.DungeonId == change.SceneID);
-        Assert.Equal(0, snapshot.StageModuleData.Stage); // Whale Prepare=0
+        Assert.Equal(stage, snapshot.StageModuleData.Stage); // Whale Prepare=0, End=2
         Assert.Contains(snapshot.Vars, v => v.VarId == 901);
         Assert.Contains(snapshot.Vars, v => v.VarId == 902);
+        Assert.Contains(snapshot.Vars, v => v.VarId == 127 && v.Vi64[0] >= 1); // CCurPlayerCount
+        Assert.Contains(snapshot.Vars, v => v.VarId == 128 && v.Vi64[0] > 0); // CMaxPlayerCount
         return change.SceneID;
     }
     private static async Task Command(BotClient bot, string command)
@@ -164,7 +166,7 @@ public sealed class GuildChallengeTests : IAsyncLifetime
     private async Task Kill(BotClient bot)
     {
         var a = Session(bot).DungeonAttempt!;
-        var actor = Assert.Single(a.Room.Monsters);
+        var actor = Assert.Single(a.Room.Monsters, m => !a.ScriptSpawned.Contains(m.Uid)); // not the stage's own units
         Vec3 pos = null!;
         await OnLoop(() =>
         {
@@ -178,19 +180,20 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         for (int swing = 0; ; swing++)
         {
             await bot.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = actor.Uid });
-            Assert.Equal(0, (await Next(bot, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+            int result = (await Next(bot, CombatService.UseSkill, CastSkillRsp.Parser)).Result;
+            Assert.True(result == 0, $"swing {swing}: {result}");
             var hit = await Next(bot, CombatService.SkillHit, SkillHitInfo.Parser, h => h.Dsts.Any(d => d.DstID == actor.Uid));
             if (hit.Dsts.Any(d => d.DstID == actor.Uid && d.IsDead)) return;
             Assert.True(swing < 20, "the basic attack never landed");
-            await OnLoop(() => { Session(bot).Combat.SkillCds.Clear(); Session(bot).Combat.SkillModeCds.Clear(); return Task.CompletedTask; });
+            await OnLoop(() => { Session(bot).Combat.SkillCds.Clear(); Session(bot).Combat.SkillModeCds.Clear(); Session(bot).SwingLockUntilMs = 0; Session(bot).SkillCast = null; return Task.CompletedTask; });
         }
     }
 
-    private static async Task DeliveredAsync(Func<bool> condition)
+    private static async Task DeliveredAsync(Func<bool> condition, string what = "the recovery requested by the login did not deliver")
     {
         for (var until = DateTime.UtcNow.AddSeconds(10); !condition();)
         {
-            if (DateTime.UtcNow > until) throw new TimeoutException("the recovery requested by the login did not deliver");
+            if (DateTime.UtcNow > until) throw new TimeoutException(what);
             await Task.Delay(20);
         }
     }
@@ -268,7 +271,7 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         long aliceZeny = Session(alice).Progress!.Currency.GetValueOrDefault(1);
         long bobZeny = Session(bob).Progress!.Currency.GetValueOrDefault(1);
         await Command(alice, "DungeonStart");
-        Assert.Equal(6000041, Assert.Single(Session(alice).DungeonAttempt!.Room.Monsters).Template.NpcId);
+        Assert.Equal(6000041, Assert.Single(Session(alice).DungeonAttempt!.Room.Monsters, m => !m.Invulnerable).Template.NpcId); // beside Almagia
         Assert.True((await Info(alice)).Data.LockState);
         Assert.Equal(ErrorCodes.DungeonBusy, await Enter(carol));
         await Command(alice, "DungeonWin");
@@ -643,6 +646,7 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         Service<GuildChallengeStore>().Save(guild, state);
         await Gm(alice, "!guildchallenge open");
         Assert.Equal(2, (await Info(alice)).Data.DataInfo.CurTimeMaxDiffiulty);
+        // Not cleared and no stage reward yet: "Skip stage" (LC_WhaleHelper.GetFitStage) would open stage 1, not 2.
         Assert.Equal(ErrorCodes.Parameter, await Open(alice, 2, 2));
         Assert.Equal(0, await Open(alice, 2));
         long zeny = Session(alice).Progress!.Currency.GetValueOrDefault(1);
@@ -668,7 +672,8 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         // The client's Next sends 30400 directly without another 83302.
         Assert.Equal(0, await Enter(alice, 3011121)); long nextRoom = await Load(alice, 3011121);
         Assert.Equal(0, await Enter(bob, 3011121)); Assert.Equal(nextRoom, await Load(bob, 3011121));
-        await Command(alice, "DungeonStart"); await Kill(alice);
+        await Command(alice, "DungeonStart");
+        await PlayWhale(Session(alice).DungeonAttempt!.Mode!.Whale!, alice, bob); // the stage over its scenes
         var final = await Next(alice, DungeonService.Result, DungeonResNotify.Parser);
         Assert.Equal(DungeonRes.Success, final.Res); Assert.Equal(6000, final.Rewards[1]);
         Assert.NotEmpty(final.AuctionRewards);
@@ -683,6 +688,98 @@ public sealed class GuildChallengeTests : IAsyncLifetime
         Assert.All((await Info(alice)).Data.DataInfo.DifficultyInfo[2].StageReward.Values, Assert.True);
         Assert.Equal(2, Service<GuildChallengeStore>().Load(guild).PassedDifficulty);
         Assert.Equal(2, (await Info(alice)).Data.DataInfo.CurTimeMaxDiffiulty); // next occurrence unlock policy
+    }
+
+    [ClientDataFact]
+    public async Task AWonWhaleStageShowsTheKafraWhoseInteractionLeadsToTheNextStage()
+    {
+        await using var alice = await InWorld("Alice");
+        long guild = await Guild(alice);
+        var state = Service<GuildChallengeStore>().Load(guild);
+        state.Season = Service<SeasonService>().SeasonId; state.PassedDifficulty = 2;
+        Service<GuildChallengeStore>().Save(guild, state);
+        await Gm(alice, "!guildchallenge open");
+        Assert.Equal(0, await Open(alice, 3));
+        Assert.Equal(0, await Enter(alice, 3011107)); await Load(alice, 3011107);
+        var a = Session(alice).DungeonAttempt!;
+        Assert.DoesNotContain(a.SceneActors, u => u.NpcId == 4115001);
+        await Command(alice, "DungeonStart"); await Kill(alice);
+        Assert.Equal(DungeonRes.Success, (await Next(alice, DungeonService.Result, DungeonResNotify.Parser)).Res);
+        // NpcLevelPointRespawnConfig 3011107 level -1 point 75: the Kafra, interaction 411500101 (EnterNextWhaleDungeun).
+        var kafra = Assert.Single(a.SceneActors, u => u.NpcId == 4115001);
+        Assert.Equal(75, kafra.Point);
+        await OnLoop(() => { Session(alice).Position = new Vec3 { X = kafra.X, Y = kafra.Y, Z = kafra.Z }; return Task.CompletedTask; });
+        await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq { NpcUid = kafra.Uid, InteractionId = 411500101 });
+        Assert.Equal(0, (await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser)).Result);
+        // The client's action then enters the next scene of _kDungeonId from the won room.
+        Assert.Equal(0, await Enter(alice, 3011108)); await Load(alice, 3011108);
+    }
+
+    [ClientDataFact]
+    public async Task AWipedRoomCountsItsMembersAndPromptsTheManagerOnceToLowerTheDifficulty()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Guild(alice, bob);
+        await Gm(alice, "!guildchallenge open");
+        Assert.Equal(0, await Open(alice));
+        Assert.Equal(0, await Enter(alice)); long room = await Load(alice);
+        Assert.Equal(0, await Enter(bob));
+        var counted = await Next(alice, DungeonService.Event, DungeonEventNotify.Parser, e => e.Vars.Any(v => v.VarId == 127 && v.Vi64[0] == 2));
+        Assert.Equal(2, counted.Vars.Single(v => v.VarId == 127).Vi64[0]);
+        Assert.Equal(room, await Load(bob));
+        await Command(alice, "DungeonStart");
+        async Task Die(BotClient bot) => await OnLoop(async () =>
+        {
+            var s = Session(bot); s.Dead = true; // test aid: the death itself is CombatService's
+            await Service<CombatService>().PlayerDied.InvokeAsync(s);
+        });
+        await Die(bob);
+        Assert.False(Session(alice).DungeonAttempt!.Mode is GuildChallengeService.Run { DifficultyTipSent: true });
+        await Die(alice);
+        Assert.Equal(DungeonRes.Fail, (await Next(alice, DungeonService.Result, DungeonResNotify.Parser)).Res); // NoRevive: the wipe lost the stage
+        var tip = await Next(alice, DungeonService.Event, DungeonEventNotify.Parser, e => e.CliFuncname == "CReduceDifficultyPopTips");
+        Assert.Equal(DungeonEventType.DungeonEventInvokeClientFunc, tip.EventType);
+        Assert.True(Session(alice).DungeonAttempt!.Mode is GuildChallengeService.Run { DifficultyTipSent: true });
+    }
+
+    /// <summary>The command panel's Reset (UIWords 44128): the running stage goes back to Prepare with its boss gone, the
+    /// fallen stand up, nothing is settled, and the manager's Go starts it again with a fresh boss.</summary>
+    [ClientDataFact]
+    public async Task ResetPutsTheRunningStageBackToPrepareAndGoStartsItAgain()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Guild(alice, bob);
+        await Gm(alice, "!guildchallenge open");
+        Assert.Equal(0, await Open(alice));
+        Assert.Equal(0, await Enter(alice)); long room = await Load(alice);
+        Assert.Equal(0, await Enter(bob)); Assert.Equal(room, await Load(bob));
+        await Command(bob, "DungeonReset"); // a plain member cannot, and before the fight there is nothing to reset
+        await Command(alice, "DungeonStart");
+        var a = Session(alice).DungeonAttempt!;
+        Assert.True(a.Started);
+        long boss = 0;
+        await OnLoop(() => { boss = a.Room.Monsters.Single(m => !a.ScriptSpawned.Contains(m.Uid)).Uid; return Task.CompletedTask; });
+        await OnLoop(async () =>
+        {
+            var s = Session(bob); s.Dead = true; // test aid: the death itself is CombatService's
+            await Service<CombatService>().PlayerDied.InvokeAsync(s);
+        });
+        await Command(bob, "DungeonReset");
+        Assert.True(a.Started);
+        await Command(alice, "DungeonReset");
+        await Next(alice, DungeonService.Reset, DungeonResetNtf.Parser);
+        var prepare = await Next(alice, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, n => n.StageModuleData.Stage == 0);
+        Assert.Equal(0, prepare.Stage);
+        Assert.False(a.Started); Assert.False(a.Settled);
+        Assert.Empty(a.Room.Monsters);
+        Assert.False(Session(bob).Dead);
+        await Command(alice, "DungeonStart");
+        Assert.True(a.Started);
+        long again = 0;
+        await OnLoop(() => { again = a.Room.Monsters.Single(m => !a.ScriptSpawned.Contains(m.Uid)).Uid; return Task.CompletedTask; }); // not Almagia
+        Assert.NotEqual(boss, again);
     }
 
     private sealed class ManualClock(DateTimeOffset now) : TimeProvider
