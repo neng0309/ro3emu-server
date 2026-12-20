@@ -94,12 +94,13 @@ public sealed partial class ChaosCourtService(DungeonService dungeons, MonsterSe
         _loop.ScheduleLegacy(Paced(Math.Max(0, ms)), () => Live(a, run) ? work() : Forget(a, run), name);
 
     /// <summary>A run whose fight is over is let go (its units and players with it).</summary>
-    private Task Forget(Attempt a, ChaosRun run)
+    private async Task Forget(Attempt a, ChaosRun run)
     {
         if (_runs.TryGetValue(a, out var current) && ReferenceEquals(current, run)) _runs.Remove(a);
         run.Red.Clear();
         run.Blue.Clear();
-        return Task.CompletedTask;
+        // A won fight's lights, rings and fields go at once rather than with the room.
+        await ClearAsync(a, run, [.. run.Summoned]);
     }
 
     /// <summary>A step of a move: only while that move is the run's latest (a transition starts a new serial).</summary>
@@ -130,7 +131,10 @@ public sealed partial class ChaosCourtService(DungeonService dungeons, MonsterSe
     private static long Floor(MonsterUnit boss, int phase) =>
         phase < PhaseHpBp.Length ? Math.Max(1, boss.Template.MaxHp * PhaseHpBp[phase] / 10000) : 0;
 
-    /// <summary>A unit of the script: untouchable and out of the fight (the statues and Almagia are its instruments).</summary>
+    /// <summary>A unit of the script: untouchable and out of the fight (the statues and Almagia are its instruments).
+    /// The court's Almagia (NPCConfig 6020005) has no _iNoSelected and the boss's camp 3, so the client lets a player pick
+    /// it, unlike the temple's 6000005 (_iNoSelected 1); (inferred) no data gives it a part in the fight, so its hits do
+    /// nothing.</summary>
     private async Task<MonsterUnit?> PlaceAsync(Attempt a, ChaosRun run, int npc, long point, bool fights = false)
     {
         if (monsters.Template(npc) == null || _catalog.ScenePoint(a.Plan.SceneEntry, point) is not { } at) return null;
@@ -239,17 +243,27 @@ public sealed partial class ChaosCourtService(DungeonService dungeons, MonsterSe
 
     /// <summary>The row's show on the unit for its action time, on the cast wire (the hits are the move's own).</summary>
     private Task<long> ShowAsync(MonsterUnit unit, int skill, Vec3? at = null, float? face = null) =>
-        combat.PlayBossShowAsync(unit, skill, (int)PacedMs(SkillMs(skill)), at, face);
+        PerformAsync(unit, skill, SkillMs(skill), at, face);
+
+    /// <summary>A show of <paramref name="ms"/>: the unit neither swings nor chases until it ends, as a boss skill's action
+    /// time holds it in MonsterService (BusyUntilMs), so its normal attack does not cut the show's animation.</summary>
+    private Task<long> PerformAsync(MonsterUnit unit, int skill, int ms, Vec3? at = null, float? face = null)
+    {
+        long paced = PacedMs(ms);
+        unit.BusyUntilMs = Math.Max(unit.BusyUntilMs, _loop.NowMs + paced);
+        return combat.PlayBossShowAsync(unit, skill, (int)paced, at, face);
+    }
 
     private int SkillMs(int skill) => (int)Math.Max(0, SkillConfig.Get(_data, skill)?.ActionTime ?? 0);
 
-    /// <summary>The row's hit (its damage, buffs and show) on the fighters <paramref name="caught"/> picks.</summary>
-    private async Task HitAsync(Attempt a, MonsterUnit caster, int skill, Func<GameSession, (float X, float Z), bool> caught)
+    /// <summary>The row's hit (its damage, buffs and show, or <paramref name="showPoint"/>) on the fighters <paramref name="caught"/> picks.</summary>
+    private async Task HitAsync(Attempt a, MonsterUnit caster, int skill, Func<GameSession, (float X, float Z), bool> caught, int showPoint = 0)
     {
         if (_data.Row("SkillConfig", skill) is not { } row) return;
         var victims = Fighters(a).Where(s => caught(s, RaidTrialsService.Where(s))).ToArray();
         if (victims.Length > 0)
-            await combat.MonsterSkillHitAsync(caster, row, victims, caster.Uid, damagePercent: monsters.BossOptions.DamagePercent, bossDebuffsOnly: true);
+            await combat.MonsterSkillHitAsync(caster, row, victims, caster.Uid, damagePercent: monsters.BossOptions.DamagePercent,
+                bossDebuffsOnly: true, showPoint: showPoint);
     }
 
     private Task HitAllAsync(Attempt a, ChaosRun run, MonsterUnit caster, int skill) => HitAsync(a, caster, skill, (_, _) => true);

@@ -54,6 +54,7 @@ public sealed partial class ScriptedDungeonService
     private async Task BackToHeadAsync(Attempt a, WhaleRun whale)
     {
         whale.Moving = true;
+        Attempt? rally = null;
         try
         {
             if (_catalog.GuildChallenge(whale.Head, a.Plan.MaxPlayers) is not { } plan)
@@ -62,18 +63,19 @@ public sealed partial class ScriptedDungeonService
                 return;
             }
             int phase = whale.Phase + 1;
-            bool rally = phase == WhalePhase.Rally;
+            bool back = phase == WhalePhase.Rally;
             foreach (var member in Present(a)) await StopWhaleSlideAsync(member);
-            whale.Passed = rally ? WhaleStep.AfterWastes : WhaleStep.AfterChute;
+            whale.Passed = back ? WhaleStep.AfterWastes : WhaleStep.AfterChute;
             var to = await MoveRunAsync(a, plan, [.. Present(a).Where(a.Loaded.Contains)], settled: false, room =>
             {
                 Prepare(a, whale, room, phase);
-                return rally ? Task.CompletedTask : BeginCannonsAsync(room, whale, phase);
-            }, rally ? _catalog.ScenePoint(whale.Head, WhaleBackPoint) : null);
+                return back ? Task.CompletedTask : BeginCannonsAsync(room, whale, phase);
+            }, back ? _catalog.ScenePoint(whale.Head, WhaleBackPoint) : null);
             await ArrivedAsync(a, whale, to);
-            if (to != null && rally && !to.Settled) await FightBossAsync(to, whale);
+            if (to != null && back && !to.Settled) rally = to;
         }
         finally { whale.Moving = false; }
+        if (rally != null) await FightBossAsync(rally, whale); // arrived: the back's script runs only once the move is over
     }
 
     /// <summary>
@@ -171,16 +173,22 @@ public sealed partial class ScriptedDungeonService
     {
         var alive = loaded.Where(s => !s.Dead).ToArray();
         if (alive.Length == 0) return;
+        // Only a player it would keep: one past its leash is dropped on its next tick and taken again every watch.
         foreach (var unit in a.Room.Monsters.Where(m => !m.Dead && m.Target == null && a.ScriptSpawned.Contains(m.Uid)))
-            _monsters.Engage(unit, alive.MinBy(s => MonsterService.Distance(s.Position.X, s.Position.Z, unit.X, unit.Z))!);
+            if (alive.Where(s => _monsters.WouldKeep(unit, s)).MinBy(s => MonsterService.Distance(s.Position.X, s.Position.Z, unit.X, unit.Z)) is { } nearest)
+                _monsters.Engage(unit, nearest);
     }
 
-    /// <summary>The Chute: the client's slide (30404 SyncWhaleBackState 1, Change3C 16 GVG_Whale_Slide) and Lope.</summary>
+    /// <summary>(inferred) The Chute's slide, cm/s: ClientConfig SlideCamera.Presets.Free (speed 12, sideSpeed 8, camera 0).</summary>
+    private const long ChuteSideCm = 800, ChuteDownCm = 1200;
+
+    /// <summary>The Chute: SyncWhaleBackState 1 swaps the controls (Change3C 16), the slide custom data moves the player.</summary>
     private async Task StartWhaleSlideAsync(Attempt a, GameSession s)
     {
         await SendQuietAsync(s, DungeonService.Event, DungeonService.InvokeClientFunc(a.Plan.SceneEntry, WhaleBackState,
             new EventParams { IntParams = { WhaleBackSliding } }));
         if (s.Role is not { } role) return;
+        if (SetCustomData is { } set) await StartSlideForAsync(set, s, ChuteSideCm, ChuteDownCm, camera: 0);
         await _buffs.AddAsync(s, SlideLookBuff, ChuteBuffMs, role.Id);
         await _buffs.AddAsync(s, LopeButtonBuff, ChuteBuffMs, role.Id);
     }
@@ -190,6 +198,7 @@ public sealed partial class ScriptedDungeonService
     {
         // The scene change may have cleared the buffs first (BuffConfig _iSceneClear): the Chute itself still counts.
         _lopeUntil.Remove(s);
+        await StopSlideAsync(s);
         bool chute = s.Buffs.Any(b => b.ConfigId == SlideLookBuff) || Whale(s.DungeonAttempt)?.Chute == s.SceneEntry;
         if (s.Role == null || !chute && !s.Buffs.Any(b => b.ConfigId == LopeButtonBuff)) return;
         if (chute && !s.SceneLoading)

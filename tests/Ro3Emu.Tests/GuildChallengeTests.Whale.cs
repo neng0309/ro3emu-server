@@ -4,6 +4,7 @@ using Ro3Emu.Bot;
 using Ro3Emu.Server;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Game;
+using Ro3Emu.Server.Maps;
 
 namespace Ro3Emu.Tests;
 
@@ -21,13 +22,14 @@ public sealed partial class GuildChallengeTests
         await Gm(alice, "!guildchallenge open");
         Assert.Equal(0, await Open(alice, 3));
         Assert.Equal(0, await Enter(alice, 3011107)); await Load(alice, 3011107);
-        await Command(alice, "DungeonStart"); await Kill(alice);
+        await Command(alice, "DungeonStart"); await Kill(alice); await Watched(alice, 3006);
         Assert.Equal(DungeonRes.Success, (await Next(alice, DungeonService.Result, DungeonResNotify.Parser)).Res);
         Assert.Equal(0, await Enter(alice, 3011108)); await Load(alice, 3011108);
         var whale = Session(alice).DungeonAttempt!.Mode!.Whale!;
         Assert.Equal((3011112, 3011111), (whale.Boneyard, whale.Chute));
         await Command(alice, "DungeonStart");
         await PlayWhale(whale, alice);
+        await Watched(alice, 3007); // the airship sails up to the court at stage 2's win (inferred)
         Assert.Equal(DungeonRes.Success, (await Next(alice, DungeonService.Result, DungeonResNotify.Parser)).Res);
 
         // The result is shown in the flats, whose Kafra (editor point 19) leads on to 3011110 and, won, its own flats.
@@ -96,6 +98,7 @@ public sealed partial class GuildChallengeTests
         await Until(() => !boss.Invulnerable && boss.GuardHp == boss.Template.MaxHp * 4830 / 10000); // the hold is over
         await OnLoop(() => { boss.GuardHp = 0; return Task.CompletedTask; }); // test aid: past the later holds
         await Kill(alice);
+        await Watched(alice, 3006);
         Assert.Equal(DungeonRes.Success, (await Next(alice, DungeonService.Result, DungeonResNotify.Parser)).Res);
     }
 
@@ -149,6 +152,9 @@ public sealed partial class GuildChallengeTests
     private async Task PlayWhale(WhaleRun whale, params BotClient[] bots)
     {
         var bot = bots[0];
+        // The boss's moves and the sky's stings without damage: the run is what is tested here (WhaleBack's own tests).
+        Service<IOptions<ServerOptions>>().Value.BossSkills.DamagePercent = 0;
+        await OnLoop(() => { foreach (var b in bots) Session(b).GmCombat |= GmCombatSwitches.Unlimited; return Task.CompletedTask; }); // nor its swings
         await Cannons(bots, whale, phase: 1);
         Assert.Equal((2, 3), (whale.Phase, whale.Passed));
 
@@ -163,7 +169,7 @@ public sealed partial class GuildChallengeTests
         await At(bot, whale.Boneyard, 28);
         foreach (var b in bots) await Load(b, whale.Head, stage: 1);
         Assert.Equal((4, 3), (whale.Phase, whale.Passed));
-        Assert.Equal(kept, Assert.Single(Session(bot).DungeonAttempt!.Room.Monsters).Hp);
+        Assert.Equal(kept, WhaleBoss(Session(bot).DungeonAttempt!).Hp);
 
         await HitDown(bot, whale);
         foreach (var b in bots) await Load(b, whale.Chute, stage: 1);
@@ -171,12 +177,22 @@ public sealed partial class GuildChallengeTests
         var slide = await Next(bot, DungeonService.Event, DungeonEventNotify.Parser, e => e.CliFuncname == "SyncWhaleBackState");
         Assert.Equal(1, slide.Params[0].IntParams[0]);
         await Until(() => Session(bot).Buffs.Any(b => b.ConfigId == 6000001));
+        // the slide itself is the slide custom data: SyncWhaleBackState alone leaves the player walking
+        Assert.True(ScriptedDungeonService.Sliding(Session(bot)));
+        // a shooter whose leash does not reach the player is not taken and dropped every watch
+        long[] Dropped() => [.. bot.Inbox.Snapshot().Where(e => e.IsGame(WorldCoreService.Hatred))
+            .SelectMany(e => PlayerBeHatredNotify.Parser.ParseFrom(e.Body).RemoveEnemyList)];
+        int before = Dropped().Length;
+        long since = Service<GameLoop>().NowMs;
+        await Until(() => Service<GameLoop>().NowMs >= since + 1500); // three watches
+        Assert.All(Dropped().Skip(before).CountBy(uid => uid), dropped => Assert.Equal(1, dropped.Value));
         // the Chute keeps its slide controls: the button's buff is no Lope form there
         Assert.Equal(0, Service<CombatService>().FormSkill?.Invoke(Session(bot), new CastSkillReq { SkillId = 1001101, ComboIndex = 1 }));
 
         await At(bot, whale.Chute, 19);
         foreach (var b in bots) await Load(b, whale.Head, stage: 1);
         Assert.DoesNotContain(Session(bot).Buffs, b => b.ConfigId is 6000001 or 6003001);
+        Assert.False(ScriptedDungeonService.Sliding(Session(bot)));
         Assert.Equal((6, 4), (whale.Phase, whale.Passed));
         await Cannons(bots, whale, phase: 6);
         Assert.Equal((7, 7), (whale.Phase, whale.Passed));
@@ -202,17 +218,23 @@ public sealed partial class GuildChallengeTests
             await Until(() => whale.Weak == shot * 10);
         }
         await Until(() => hook.Buffs.Any(b => b.ConfigId == 6101301) && whale.Passed == (phase == 1 ? 1 : 5));
+        await Next(bot, ScriptedDungeonService.SystemBroadcast, SystemBoardCastMsgNtf.Parser, c => c.ChatId == 6100002); // about to become Weak
+        await Next(bot, ScriptedDungeonService.SystemBroadcast, SystemBoardCastMsgNtf.Parser, c => c.ChatId == 6100003); // Weak
         Assert.DoesNotContain(heavy[0].Buffs, b => b.ConfigId == 6101501);
         await OnLoop(() => Service<WorldInteractionService>().PutDownFromSceneActorAsync(Session(bot), a.Riders[Session(bot)]));
         Assert.Equal(0, await Interact(bot, hook, 6000014));
-        await Fire(bot, 6109101);
+        await Fire(bot, 6109101, seatStop: 2.8f);
         await Until(() => whale.Hooked && a.SceneActors.Any(u => u.NpcId == 6100016));
         var marker = Assert.Single(a.SceneActors, u => u.NpcId == 6100016);
+        await Next(bot, ScriptedDungeonService.SystemBroadcast, SystemBoardCastMsgNtf.Parser, c => c.ChatId == 6100005); // line secured
         await OnLoop(() => Service<WorldInteractionService>().PutDownFromSceneActorAsync(Session(bot), a.Riders[Session(bot)]));
         Assert.Equal(0, await Interact(bot, marker, 6000017));
-        await Until(() => whale.Boarded && a.Room.Monsters.Count == 1);
+        await Until(() => whale.Boarded && a.Room.Monsters.Any(m => !a.ScriptSpawned.Contains(m.Uid)));
         foreach (var other in bots.Skip(1)) Assert.Equal(0, await Interact(other, marker, 6000017)); // the line stays up for all
     }
+
+    /// <summary>The stage's boss, not the units its script brings (the sky's jellyfish, the airship monsters, the elites).</summary>
+    private static MonsterUnit WhaleBoss(DungeonService.Attempt a) => a.Room.Monsters.Single(m => !a.ScriptSpawned.Contains(m.Uid));
 
     private async Task<int> Interact(BotClient bot, SceneActorUnit actor, long interaction)
     {
@@ -221,11 +243,15 @@ public sealed partial class GuildChallengeTests
         return (await Next(bot, SceneService.NpcInteraction, NpcInteractionRsp.Parser)).Result;
     }
 
-    private async Task Fire(BotClient bot, int skill)
+    /// <param name="seatStop">The stop the client sends right behind the shot, this far from where the gun was taken: the
+    /// seat it put the gunner on.</param>
+    private async Task Fire(BotClient bot, int skill, float seatStop = 0)
     {
         var s = Session(bot);
         await OnLoop(() => { s.Combat.SkillCds.Clear(); s.Combat.SkillModeCds.Clear(); s.SkillCast = null; return Task.CompletedTask; });
         await bot.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = skill, OpUnitId = s.Role!.Id, TargetPos = s.Position.Clone() });
+        if (seatStop > 0)
+            await bot.SendGameAsync(MsgId.Walk, new WalkReq { Pos = new Vec3 { X = s.Position.X + seatStop, Y = s.Position.Y, Z = s.Position.Z }, BStop = true, SpeedRate = 1 });
         Assert.Equal(0, (await Next(bot, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
     }
 
@@ -233,7 +259,7 @@ public sealed partial class GuildChallengeTests
     private async Task HitDown(BotClient bot, WhaleRun whale)
     {
         int phase = whale.Phase;
-        var boss = Assert.Single(Session(bot).DungeonAttempt!.Room.Monsters);
+        var boss = WhaleBoss(Session(bot).DungeonAttempt!);
         Vec3 pos = null!;
         await OnLoop(() =>
         {

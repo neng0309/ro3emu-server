@@ -117,11 +117,13 @@ public sealed partial class DungeonService(GameData data, DungeonCatalog catalog
     internal DungeonStatisticsService Stats { get; private set; } = null!;
     internal ScriptedDungeonService Scripted { get; private set; } = null!;
     internal ChaosCourtService Chaos { get; private set; } = null!;
+    internal WhaleBackService WhaleBack { get; private set; } = null!;
 
     internal void BindSubsystems(RaidTrialsService raids, RealmOfGodsService realm, DungeonStatisticsService stats, ScriptedDungeonService scripted,
-        ChaosCourtService chaos)
+        ChaosCourtService chaos, WhaleBackService whaleBack)
     {
         Chaos = chaos;
+        WhaleBack = whaleBack;
         chaos.Wire();
         Raids = raids;
         Realm = realm;
@@ -216,13 +218,18 @@ public sealed partial class DungeonService(GameData data, DungeonCatalog catalog
     internal Task<Attempt?> MoveGuildChallengeToLobbyAsync(Attempt a, long lobby, IReadOnlyList<GameSession> members) =>
         Scripted.MoveGuildChallengeToLobbyAsync(a, lobby, members);
     internal Task ShowGuildChallengeNpcsAsync(Attempt a) => Scripted.ShowGuildChallengeNpcsAsync(a);
+    internal Task TeleportInRoomAsync(GameSession s, MapPoint at) => Scripted.TeleportInRoomAsync(s, at);
     internal List<DungeonCatalog.Plan> RandomPool(DungeonCatalog.Plan origin, IReadOnlyCollection<GameSession> members) =>
         Scripted.RandomPool(origin, members);
     public Task DeliverJourneyPendingAsync(GameSession s) => Scripted.DeliverJourneyPendingAsync(s);
     public Task<int> RestartJourneyAsync(GameSession session) => Scripted.RestartJourneyAsync(session);
     public Task<bool> EnterFromRegionAsync(GameSession s, MapRegion region) => Scripted.EnterFromRegionAsync(s, region);
     public Task<bool> TryInteractAsync(GameSession s, NpcInteractionReq req) => Scripted.TryInteractAsync(s, req);
-    public Task PlotEndedAsync(GameSession s, long plotId) => Scripted.PlotEndedAsync(s, plotId);
+    public async Task PlotEndedAsync(GameSession s, long plotId)
+    {
+        if (s.DungeonAttempt is { Mode: { } mode } a && s.InstanceId == a.Room.Id) await mode.OnPlotEndedAsync(a, s, plotId);
+        await Scripted.PlotEndedAsync(s, plotId);
+    }
 
     public Task PlayerMovedAsync(GameSession s) => Scripted.PlayerMovedAsync(s);
     internal static float RideLength(IReadOnlyList<(float X, float Y, float Z)> path) => ScriptedDungeonService.RideLength(path);
@@ -595,6 +602,7 @@ public sealed partial class DungeonService(GameData data, DungeonCatalog catalog
         await SendReviveInfoAsync(s, a);
         await SendRosterAsync(a);
         await RefreshBondsAsync(a);
+        if (a.Mode is { } mode) await mode.OnLoadedAsync(a, s);
         if (ReadyToStart(a)) await StartAsync(a);
     }
 
@@ -704,6 +712,21 @@ public sealed partial class DungeonService(GameData data, DungeonCatalog catalog
         // Published on the recipient's loop (E-design §3 phase 3): a notice from another member's map loop or the world's.
         try { await _loop.OnSessionAsync(s, () => s.SendGameAsync(id, msg)); }
         catch (Exception e) { _log.LogWarning(e, "Dungeon notification {Message} failed for {Role}", id, s.Role?.Id); }
+    }
+
+    /// <summary>
+    /// A PlotInterpretation story for the room, or for one member: a var change of <see cref="StoryVar"/>, on which the
+    /// client calls PlayCutSceneStory, once per push (LC_DunGeon_Base).
+    /// </summary>
+    internal Task PlayStoryAsync(Attempt a, long plot, GameSession? only = null)
+    {
+        if (PlotInterpretation.Get(_data, plot) == null) return Task.CompletedTask;
+        var change = new DungeonEventNotify
+        {
+            DungeonEntry = a.Plan.SceneEntry, EventType = (DungeonEventType)4, // DungeonEventDungeonVarChange
+            StageNum = a.Wave + 1, LevelNum = 1, Vars = { new DungeonVar { VarId = StoryVar, Vi64 = { plot } } },
+        };
+        return only != null ? only.SendGameAsync(Event, change) : BroadcastAsync(a, Event, change);
     }
 
     internal Task BroadcastAsync(Attempt a, uint id, IMessage msg) =>
