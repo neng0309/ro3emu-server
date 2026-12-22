@@ -80,7 +80,7 @@ public sealed partial class CombatService : IShardTicker
     /// <summary>EffectData 1000002, the hit effect a monster's normal swing shows on players and tower pets too.</summary>
     internal const int DefaultHitEffect = 1000002;
 
-    internal long NextSessionId() => ++_sessionIds;
+    internal long NextSessionId() => Interlocked.Increment(ref _sessionIds); // every map's loop draws from it
     internal PetCombatService PetCombat { get; private set; } = null!;
     internal void BindPets(PetCombatService pets) => PetCombat = pets;
     internal CombatEffectsService Effects { get; private set; } = null!;
@@ -231,8 +231,8 @@ public sealed partial class CombatService : IShardTicker
         IReadOnlyList<MonsterUnit>? chosenTargets = null, IReadOnlyList<GameSession>? chosenAllies = null) =>
         Effects.ApplyEffectsAsync(s, action, center, field, chosenTargets, chosenAllies);
     internal Task ResolveCastAsync(GameSession s, ActiveSkillCast action) => Effects.ResolveCastAsync(s, action);
-    internal static int[] CleanseKinds(JsonElement row) => CombatEffectsService.CleanseKinds(row);
-    internal static bool Cleanses(int[] kinds, BuffConfig buff) => CombatEffectsService.Cleanses(kinds, buff);
+    internal static int[] CleanseKinds(JsonElement row) => SkillCleanse.Kinds(row);
+    internal static bool Cleanses(int[] kinds, BuffConfig buff) => SkillCleanse.Cleanses(kinds, buff);
     internal Task CastExtraAsync(GameSession s, JsonElement row, IReadOnlyList<MonsterUnit> targets, bool parametersApplied = false,
         long sessionId = 0) =>
         Effects.CastExtraAsync(s, row, targets, parametersApplied, sessionId);
@@ -637,6 +637,9 @@ public sealed partial class CombatService : IShardTicker
 
     /// <summary>A boss's area or targeted hit passes this player by (Ilmata's Almagia under a Lope, ScriptedDungeonService.Melody).</summary>
     internal Func<MonsterUnit, GameSession, bool>? EvadesBossHit { get; set; }
+
+    /// <summary>A script lands this cast of a boss itself (Ilmata's fins, MelodyBulletsService): the row has no blow of its own.</summary>
+    internal Func<MonsterUnit, BossSkill, bool>? ScriptedBlow { get; set; }
 
     /// <summary>The skill a player's form casts for the one asked (TransformConfig _kTransformBaseSkill), 0 to keep it.</summary>
     internal Func<GameSession, CastSkillReq, int>? FormSkill { get; set; }
