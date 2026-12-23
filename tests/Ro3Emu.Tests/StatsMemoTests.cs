@@ -1,6 +1,8 @@
+using System.Text.Json;
 using Microsoft.Extensions.Time.Testing;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Game;
+using Romsg;
 
 namespace Ro3Emu.Tests;
 
@@ -37,6 +39,37 @@ public sealed class StatsMemoTests : IAsyncLifetime
         var s = _server.Session(bot);
         await _server.OnLoopAsync(() => Assert.Equal(1, HotRead(s))); // the first hot read builds
         return s;
+    }
+
+    [Theory]
+    [InlineData("[]", true, 0)]
+    [InlineData("[[4,1]]", true, 0)]
+    [InlineData("[[]]", false, 0)]
+    [InlineData("[[9,1,1]]", false, 0)]
+    [InlineData("[[1,2000,10000,0]]", false, 1)]
+    [InlineData("[[7,2000,101,10000]]", false, 1)]
+    [InlineData("[[1,2001,0,999999],[1,2000,0,1]]", false, 1)]
+    public async Task AutomaticSwingChecksItsCostsWithAtMostOneSheet(string tuples, bool accepted, int expectedReads)
+    {
+        var s = await PlayerAsync();
+        var combat = _server.Service<CombatService>();
+        using var skill = JsonDocument.Parse("{\"_kCost\":" + tuples + "}");
+        await _server.OnLoopAsync(async () =>
+        {
+            Character.ReuseStatsInThisWork(s);
+            int reads = 0;
+            using var observer = Character.DynamicProperties.Subscribe(player =>
+            {
+                if (ReferenceEquals(s, player)) reads++;
+                return [];
+            });
+            var hp = s.CurrentHp;
+            var sp = s.CurrentSp;
+            Assert.Equal(accepted, await combat.AdmitAutomaticCostAsync(s, skill.RootElement, new CastSkillReq(), 1));
+            Assert.Equal(expectedReads, reads);
+            Assert.Equal(hp, s.CurrentHp);
+            Assert.Equal(sp, s.CurrentSp);
+        });
     }
 
     [Fact]
@@ -98,6 +131,35 @@ public sealed class StatsMemoTests : IAsyncLifetime
             Assert.Equal(0, HotRead(s));
             _clock.Advance(TimeSpan.FromMilliseconds(1));
             Assert.Equal(1, HotRead(s));
+        });
+    }
+
+    [Fact]
+    public async Task LoginPlanUsesOnlyTheUnchangedSheetFromThisWorkAndDoesNotEnableGeneralReuse()
+    {
+        var s = await PlayerAsync();
+        await _server.OnLoopAsync(() =>
+        {
+            Character.Refresh(s);
+            long builds = StatsService.Builds;
+            Character.LoginPlanStats(s);
+            Assert.Equal(builds, StatsService.Builds);
+            Character.Stats(s);
+            Assert.Equal(builds + 1, StatsService.Builds);
+            s.StatsMemoBypass++;
+            try { Character.LoginPlanStats(s); }
+            finally { s.StatsMemoBypass--; }
+            Assert.Equal(builds + 2, StatsService.Builds);
+            s.Progress!.Stats[0]++;
+            try { Character.LoginPlanStats(s); }
+            finally { s.Progress.Stats[0]--; }
+            Assert.Equal(builds + 3, StatsService.Builds);
+        });
+        await _server.OnLoopAsync(() =>
+        {
+            long builds = StatsService.Builds;
+            Character.LoginPlanStats(s);
+            Assert.Equal(builds + 1, StatsService.Builds);
         });
     }
 

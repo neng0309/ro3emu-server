@@ -46,11 +46,19 @@ internal static partial class CoreComposition
         // A stop waits for every online character's logout (Ro3Emu:ShutdownDrainSeconds); the host's own stop timeout
         // leaves 30 seconds more for the database workers and the HTTP side after it.
         var drain = TimeSpan.FromSeconds(options.ShutdownDrainSeconds);
-        services.AddSingleton(sp => ActivatorUtilities.CreateInstance<GameLoop>(sp).WithDrainBudget(drain));
+        if (options.TickRecorderMs > 0)
+        {
+            services.AddSingleton<Diagnostics.TickRecorder>();
+            services.AddHostedService(sp => sp.GetRequiredService<Diagnostics.TickRecorder>());
+        }
+        services.AddSingleton(sp => ActivatorUtilities.CreateInstance<GameLoop>(sp)
+            .WithDrainBudget(drain).WithRecorder(sp.GetService<Diagnostics.TickRecorder>()));
         services.Configure<HostOptions>(h => h.ShutdownTimeout = drain + TimeSpan.FromSeconds(30));
         services.AddSingleton<Deadlines>();
         // Startup initializers run persisted state loads and migrations before tickers, loop, and gates open.
         services.AddHostedService<RealmStartupService>();
+        if (options.PreloadGameData) services.AddHostedService<ActivityMapPreload>();
+        if (options.PreloadGameData && options.CollectAfterPreload) services.AddHostedService<PreloadCollection>();
         // Starts before the loop: by then the host has built every hosted service and, through them, every ticker.
         services.AddHostedService<GameLoopTickers>();
         services.AddHostedService<Diagnostics.LoopProfileLog>();
@@ -361,6 +369,49 @@ internal sealed class RealmStartupService(IEnumerable<IStartupInitializer> initi
     {
         foreach (var initializer in initializers)
             initializer.Initialize();
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>Compact the young generations once after loading the long-lived tables and maps.</summary>
+internal sealed partial class PreloadCollection(ILogger<PreloadCollection> log) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+        // Pay for scanning the preload before the first tick. A second pass can trigger a background
+        // gen 2 collection even when requesting only gen 1. Leave subsequent collections to the runtime.
+        GC.Collect(1, GCCollectionMode.Forced, blocking: true, compacting: true);
+        if (log.IsEnabled(LogLevel.Information))
+        {
+            double elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            LogCollection(log, elapsedMs);
+        }
+        return Task.CompletedTask;
+    }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Post-preload collection finished in {Ms:F1} ms")]
+    private static partial void LogCollection(ILogger logger, double ms);
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>After the realm's initializers and before any loop or gate starts. The first Rift round reads every
+/// candidate map, while the field MVPs need their own maps on different threads a second into startup. A cold
+/// WorldData.Map holds the shared map lock through loading the scene and its navigation data.</summary>
+internal sealed class ActivityMapPreload(WorldData world, GameData data, MvpService mvps) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        foreach (var row in Data.Config.OnePieceMapConfig.All(data))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            world.Map(row.Id);
+        }
+        mvps.PreloadFieldMaps(cancellationToken);
         return Task.CompletedTask;
     }
 

@@ -158,9 +158,13 @@ public sealed class ServerOptions
     /// Formatting and writes run off the game loop; keep it off for load tests and production.</summary>
     public string TrafficLog { get; set; } = "off";
 
-    /// <summary>Parse all client config tables before the gates open (tools/run-server.ps1 turns it on). Off by
+    /// <summary>Parse client config tables and load Rift and field MVP maps before the gates open (tools/run-server.ps1 turns it on). Off by
     /// default so the hundreds of short-lived test hosts load only the tables they touch.</summary>
     public bool PreloadGameData { get; set; }
+
+    /// <summary>Collect young generations after preloading, before the loop and gates start. Only for a
+    /// dedicated server process, since a collection affects all hosts sharing the process.</summary>
+    public bool CollectAfterPreload { get; set; }
 
     /// <summary>
     /// Folder with the data exported from the client: config/ (tools/ConfigExport), sceneeditor/ and nav/
@@ -258,6 +262,19 @@ public sealed class ServerOptions
 
     /// <summary>Every this many minutes the server log gets where the game loop spent its time (LoopProfileLog; 0 off).</summary>
     public int LoopProfileLogMinutes { get; set; } = 10;
+
+    /// <summary>Capture slow ticks or late starts to DataDir/tick-recorder at this many milliseconds (0 off).</summary>
+    public int TickRecorderMs { get; set; }
+
+    internal void ValidateLoopDiagnostics(string parameter)
+    {
+        if (LoopProfileLogMinutes is < 0 or > 1440)
+            throw new ArgumentOutOfRangeException(parameter, LoopProfileLogMinutes,
+                "Ro3Emu:LoopProfileLogMinutes must be from 0 (off) to 1440.");
+        if (TickRecorderMs is < 0 or > 60000)
+            throw new ArgumentOutOfRangeException(parameter, TickRecorderMs,
+                "Ro3Emu:TickRecorderMs must be from 0 (off) to 60000.");
+    }
 
     /// <summary>Run SQLite PRAGMA quick_check(5) on startup before opening the writer. Fails fast on a corrupt file.</summary>
     public bool StartupIntegrityCheck { get; set; } = true;
