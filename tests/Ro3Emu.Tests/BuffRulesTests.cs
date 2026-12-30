@@ -456,10 +456,16 @@ public sealed class BuffRulesTests : IAsyncLifetime
         await Eventually(() => monster.Hp < 100_000, "the monster losing HP");
     }
 
+    private sealed class NoCritRolls : CombatRolls
+    {
+        public override double Crit() => 1;
+    }
+
     [ClientDataFact]
     public async Task BreathMedicineHealsThirtyEverySecond()
     {
         await Server();
+        _app!.Services.GetRequiredService<CombatService>().Rolls = new NoCritRolls();
         await using var alice = await InWorld("Alice");
         var p = Session("alice");
         var character = _app!.Services.GetRequiredService<CharacterService>();
@@ -471,6 +477,12 @@ public sealed class BuffRulesTests : IAsyncLifetime
         var heal = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser,
             h => h.Dsts.Any(d => d.DstID == p.Role!.Id && d.DamageType == DamageType.Heal));
         Assert.Equal(30, heal.Dsts.Single().Damage);
+        var report = await Next(alice, CombatService.DamageStatistics, DamageStatisticsNotify.Parser,
+            n => n.Damages.Any(d => d.BuffId == 980101));
+        var tick = Assert.Single(report.Damages);
+        Assert.Equal(DamageType.Heal, tick.DamageType);
+        Assert.Equal(heal.Dsts.Single().HitResult, tick.HitResult);
+        Assert.Equal(heal.Dsts.Single().Damage, tick.DamageValue);
         await Eventually(() => character.Stats(p)[2000] >= 40, "the healed HP");
     }
 }
