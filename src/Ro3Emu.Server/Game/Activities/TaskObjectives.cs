@@ -342,8 +342,8 @@ public sealed partial class TaskService
             TSlotRefine => t[1] == 0 ? Enumerable.Range(1, 7).Min(g => (long)s.Profile.EquipLevels.Refine.GetValueOrDefault(g))
                 : s.Profile.EquipLevels.Refine.GetValueOrDefault((int)t[1]),
             // The active plan's purchased talent levels (the Battle Oath is its own track).
-            TTalentLevels => s.Season.SeasonTalent is { } talent && talent.Plan.TryGetValue(talent.CurPlanId, out var plan)
-                ? plan.TalentNodes.Values.Sum(n => n.CurrentLevel) : 0,
+            TTalentLevels => s.Season.Locked?.TaskLevels ?? (s.Season.SeasonTalent is { } talent
+                && talent.Plan.TryGetValue(talent.CurPlanId, out var plan) ? plan.TalentNodes.Values.Sum(n => n.CurrentLevel) : 0),
             TPetsDeployed => s.Pets?.SetupPlans.GetValueOrDefault(s.Pets.CurrentPlan)?.SetUpPets.Values.LongCount(id => id != 0) ?? 0,
             TTowerFloor or TTowerFloorReached => s.Instances.Tower is { LayerConfID: > 0 } tower && _data.Table("PetFloorConfig").Values
                 .FirstOrDefault(r => GameData.Int(r, "_iID") == tower.LayerConfID) is { ValueKind: JsonValueKind.Object } floor
@@ -370,7 +370,7 @@ public sealed partial class TaskService
             TEchoLevel => EmblemService.Worn(s).LongCount(i => (i.Attrs?.GetValueOrDefault(1001) ?? 0) >= t[1]),
             TEchoResonance => EmblemService.Resonances(s, _data).Values.LongCount(stage => stage >= t[1]),
             TEnchants => s.Items.Where(i => i.Grid > 0 && ItemQuality(i.Entry) >= t[1]
-                && _data.Row("ItemConfig", i.Entry) is { } row && GameData.Int(row, "_iType") == 5).Sum(i => (long)i.Enchantments.Count),
+                && _data.Row("ItemConfig", i.Entry) is { } row && GameData.Int(row, "_iType") == 5).Sum(i => (long)i.EnchantmentCount),
             TStunts => s.Items.LongCount(i => i.Grid > 0 && _data.Row("ItemConfig", i.Entry) is { } row
                 && GameData.Int(row, "_iType") == 5 && EquipmentAffixes.Specials(i).LongCount() >= t[1]),
             TPetRoom => s.Pets?.IncubationLv ?? -1,

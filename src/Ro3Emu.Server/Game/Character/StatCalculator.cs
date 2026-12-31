@@ -1,4 +1,7 @@
 using System.Collections.Frozen;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.Extensions.ObjectPool;
 using Ro3Emu.Server.Data;
 
 namespace Ro3Emu.Server.Game;
@@ -87,11 +90,73 @@ public sealed class StatSheet
 /// </summary>
 public static class StatCalculator
 {
+    // AttributeConfig calculation types are numbered 1..6. Keep the sums in the dictionary entry instead
+    // of allocating a double[7] per root on every buff refresh.
+    [InlineArray(7)]
+    private struct Sums
+    {
+        private double _first;
+    }
+
     public static StatSheet Compute(IReadOnlyDictionary<int, double> raw, GameData data)
     {
+        var values = new Dictionary<int, long>(raw.Count + StatSheet.Headroom);
+        var bases = new Dictionary<int, long>(raw.Count + 8);
+        Fill(raw, data, values, bases);
+        return new StatSheet(values, bases);
+    }
+
+    // Conversions read the preceding stage in full before updating the sheet. Until Finish, neither
+    // dictionary escapes this calculation. A published sheet (including its shared Base) is never reused.
+    internal sealed class Calculation(IReadOnlyDictionary<int, double> raw, GameData data)
+    {
+        private readonly Dictionary<int, long> _values = new(raw.Count + StatSheet.Headroom);
+        private readonly Dictionary<int, long> _bases = new(raw.Count + 8);
+        private bool _finished;
+
+        internal long this[int id] => _values.GetValueOrDefault(id);
+
+        internal void Refresh()
+        {
+            if (_finished) throw new InvalidOperationException("The stat sheet has already been published.");
+            _values.Clear();
+            _bases.Clear();
+            Fill(raw, data, _values, _bases);
+        }
+
+        internal StatSheet Finish()
+        {
+            _finished = true;
+            return new StatSheet(_values, _bases);
+        }
+    }
+
+    private static void Fill(IReadOnlyDictionary<int, double> raw, GameData data,
+        Dictionary<int, long> values, Dictionary<int, long> bases)
+    {
         var metas = Metas(data);
-        var (values, bases) = (new Dictionary<int, long>(raw.Count + StatSheet.Headroom), new Dictionary<int, long>(raw.Count + 8));
-        var groups = new Dictionary<int, double[]>();
+        var pool = data.Derived("StatCalculator.Groups", static _ =>
+            new DefaultObjectPool<Dictionary<int, Sums>>(new ScratchPolicy<Sums>(), maximumRetained: 16));
+        var groups = pool.Get();
+        try { Fill(raw, metas, groups, values, bases); }
+        finally { pool.Return(groups); }
+    }
+
+    internal sealed class ScratchPolicy<T> : PooledObjectPolicy<Dictionary<int, T>>
+    {
+        public override Dictionary<int, T> Create() => [];
+
+        public override bool Return(Dictionary<int, T> obj)
+        {
+            if (obj.EnsureCapacity(0) > 1024) return false;
+            obj.Clear();
+            return true;
+        }
+    }
+
+    private static void Fill(IReadOnlyDictionary<int, double> raw, FrozenDictionary<int, Meta> metas,
+        Dictionary<int, Sums> groups, Dictionary<int, long> values, Dictionary<int, long> bases)
+    {
         foreach (var (id, value) in raw)
         {
             int root = metas.TryGetValue(id, out var meta) ? meta.Root : 0;
@@ -102,7 +167,7 @@ public static class StatCalculator
                 bases[id] = (long)Math.Floor(value);
                 continue;
             }
-            if (!groups.TryGetValue(root, out var b)) groups[root] = b = new double[7];
+            ref var b = ref CollectionsMarshal.GetValueRefOrAddDefault(groups, root, out _);
             b[meta.Calc] += Scale(meta.DataType, value);
             if (id != root)
             {
@@ -118,7 +183,6 @@ public static class StatCalculator
             values[root] = dt == 0 ? (long)Math.Ceiling(final - 1e-6) : (long)Math.Round(Unscale(dt, final));
             bases[root] = (long)Math.Floor(raw.GetValueOrDefault(root));
         }
-        return new StatSheet(values, bases);
     }
 
     /// <summary>One AttributeConfig row as the pipeline reads it: _iPreAttri, _iCalculateType (anything but 1-4 and 6

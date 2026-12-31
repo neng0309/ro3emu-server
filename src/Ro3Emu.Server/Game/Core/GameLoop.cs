@@ -656,7 +656,6 @@ public sealed partial class GameLoop : IHostedService, IDisposable
             using var waiter = new HighResolutionWaiter(lane.WorkAvailable);
             using var history = _recorder == null ? null : new TickHistory(_recorder, lane.Index);
             lane.History = history;
-            lane.NextTick = TickInterval;
             long queuedTicks = 0;
             long itemTicks = 0;
             int items = 0;
@@ -704,8 +703,10 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                             if (lane == W) UnparkItem();
                             Release(tickerPermit);
                         }
-                        history?.Work(Stopwatch.GetTimestamp() - one, ticker.GetType().Name);
-                        _metrics?.RecordTicker(ticker.GetType().Name, Stopwatch.GetElapsedTime(one).TotalMilliseconds);
+                        long elapsed = Stopwatch.GetTimestamp() - one;
+                        history?.Work(elapsed, ticker.GetType().Name);
+                        _metrics?.RecordTicker(ticker.GetType().Name, elapsed * 1000d / Stopwatch.Frequency);
+                        if (ticker is Maps.MapInstance map) _metrics?.Current.MapWork.Record(lane.Index, map.SceneEntry, elapsed, combat: false);
                     }
                     lane.InTickerPass = false;
                     if (lane.Index == LoopShards.World)
@@ -815,6 +816,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
             return false;
         }
         lane.Timers.Dequeue();
+        lane.CombatScene = null;
         permit.Work = timer;
         long started = Stopwatch.GetTimestamp();
         double lateness = (Now - due).TotalMilliseconds;
@@ -835,6 +837,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
         if (_metrics != null)
         {
             string work = PermitWork(permit);
+            if (lane.CombatScene is long scene) _metrics.Current.MapWork.Record(lane.Index, scene, elapsed, combat: true);
             lane.History?.Timer(elapsed, work);
             _metrics.RecordItemWork(work, timerMs);
             if (timerMs >= SlowItemMs) _metrics.RecordSlowItem(work, timerMs);

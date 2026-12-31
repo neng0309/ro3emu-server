@@ -73,13 +73,15 @@ public sealed partial class SkillService
     /// The career's normal attack: JobConfig._kSkillNormalID (a row id). (inferred) The Magician careers name 1200001, which has
     /// no SkillConfig row; those take their unarmed JobAttackConfig row, the career's or the nearest parent's.
     /// </summary>
-    public int NormalAttack(int career) => _normalAttacks.GetOrAdd(career, FindNormalAttack);
+    public int NormalAttack(int career) => _normalAttacks.TryGetValue(career, out var known) ? known
+        : _normalAttacks.GetOrAdd(career, FindNormalAttack);
 
     // Level() asks for the career's attack group on every passive of every stat sheet; both are fixed per career.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, int> _normalAttacks = new(), _attackGroups = new();
 
-    private int AttackGroup(int career) => _attackGroups.GetOrAdd(career, c =>
-        _data.Row("SkillConfig", NormalAttack(c)) is { } atk ? (int)GameData.Int(atk, "_iSkillID") : -1);
+    private int AttackGroup(int career) => _attackGroups.TryGetValue(career, out var known) ? known
+        : _attackGroups.GetOrAdd(career, c =>
+            _data.Row("SkillConfig", NormalAttack(c)) is { } atk ? (int)GameData.Int(atk, "_iSkillID") : -1);
 
     private int FindNormalAttack(int career)
     {
@@ -113,14 +115,15 @@ public sealed partial class SkillService
     /// when its skill list holds this skill (LC_SkillGrowthHelper.GetHasSkillQueue: a group whose row has that system
     /// type), and puts the Lineup button on the bar when the wheel's queue slot holds its row id.
     /// </summary>
-    internal int QueueGroup(int career) => _queueGroups.GetOrAdd(career, c =>
-    {
-        foreach (int chained in CareerChain(c).AsEnumerable().Reverse())
-            if (_data.Row("JobConfig", chained) is { } job && new JobConfig(job).QueueSkillId is > 0 and var id
-                && _data.Row("SkillConfig", id) is { } row && new SkillConfig(row) is { SystemType: QueueSystemType } queue)
-                return (int)queue.SkillId;
-        return 0;
-    });
+    internal int QueueGroup(int career) => _queueGroups.TryGetValue(career, out var known) ? known
+        : _queueGroups.GetOrAdd(career, c =>
+        {
+            foreach (int chained in CareerChain(c).AsEnumerable().Reverse())
+                if (_data.Row("JobConfig", chained) is { } job && new JobConfig(job).QueueSkillId is > 0 and var id
+                    && _data.Row("SkillConfig", id) is { } row && new SkillConfig(row) is { SystemType: QueueSystemType } queue)
+                    return (int)queue.SkillId;
+            return 0;
+        });
 
     internal const int QueueSystemType = 6;
 
@@ -147,14 +150,18 @@ public sealed partial class SkillService
         return [.. sums];
     });
 
-    private IReadOnlyDictionary<int, int> Replacements(int career) => _replacements.GetOrAdd(career, c => _data.Row("JobConfig", c) is { } row
-        ? GameData.Pairs(row, "_kSkillReplace").ToDictionary(p => (int)p.Id, p => (int)p.Value)
-        : []);
+    private IReadOnlyDictionary<int, int> Replacements(int career) => _replacements.TryGetValue(career, out var known) ? known
+        : _replacements.GetOrAdd(career, c => _data.Row("JobConfig", c) is { } row
+            ? GameData.Pairs(row, "_kSkillReplace").ToDictionary(p => (int)p.Id, p => (int)p.Value)
+            : []);
 
     /// <summary>Learnable skill groups of a career chain (SkillTreeConfig rows _iX1.._iX7) with the career that teaches them.</summary>
-    internal IReadOnlyList<(int Group, int Career)> Tree(int career) => _trees.GetOrAdd(career, BuildTree);
+    internal IReadOnlyList<(int Group, int Career)> Tree(int career) => _trees.TryGetValue(career, out var known) ? known
+        : _trees.GetOrAdd(career, BuildTree);
 
-    internal bool InTree(int career, int group) => _treeGroups.GetOrAdd(career, c => [.. Tree(c).Select(t => t.Group)]).Contains(group);
+    internal bool InTree(int career, int group) =>
+        (_treeGroups.TryGetValue(career, out var known) ? known
+            : _treeGroups.GetOrAdd(career, c => [.. Tree(c).Select(t => t.Group)])).Contains(group);
 
     private List<(int Group, int Career)> BuildTree(int career)
     {
@@ -178,13 +185,15 @@ public sealed partial class SkillService
     // reading its fields by name from the JSON row was the largest share of the loop's time at 200 players.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, (int Activation, int Initial)> _initials = new();
 
-    private (int Activation, int Initial) InitialOf(int group) => _initials.GetOrAdd(group, g =>
-        SkillConfig.Get(_data, RealId(g, 1)) is { } row ? ((int)row.ActivateCondition, (int)row.InitialLevel) : (0, 0));
+    private (int Activation, int Initial) InitialOf(int group) => _initials.TryGetValue(group, out var known) ? known
+        : _initials.GetOrAdd(group, g =>
+            SkillConfig.Get(_data, RealId(g, 1)) is { } row ? ((int)row.ActivateCondition, (int)row.InitialLevel) : (0, 0));
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, long> _basicTypes = new();
 
     /// <summary>SkillConfig._iBasicType of a row id (1 active, 0 passive), or -1 when the row does not exist.</summary>
-    internal long BasicType(int rowId) => _basicTypes.GetOrAdd(rowId, id => SkillConfig.Get(_data, id) is { } row ? row.BasicType : -1);
+    internal long BasicType(int rowId) => _basicTypes.TryGetValue(rowId, out var known) ? known
+        : _basicTypes.GetOrAdd(rowId, id => SkillConfig.Get(_data, id) is { } row ? row.BasicType : -1);
 
     /// <summary>Skill points per job rank: earned from JobLvConfig._iSkillPoint (whole earlier ranks, current rank up to the job level) minus spent.</summary>
     private Dictionary<int, int> SkillPoints(RoleProgress p)
@@ -231,22 +240,36 @@ public sealed partial class SkillService
         return Math.Max(saved, initial);
     }
 
-    private DBSkillData BuildFresh(GameSession session)
+    private int FillSkillList(DBSkillData skillData, RoleProgress p)
     {
-        var p = session.Progress!;
         int atk = NormalAttack(p.Career);
         int atkGroup = _data.Row("SkillConfig", atk) is { } a ? (int)GameData.Int(a, "_iSkillID") : 0;
         var tree = Tree(p.Career);
-        var skillData = new DBSkillData { MaxPlanCount = PlanCount, CurrentPlanIndex = 0, CurrentAtkSkillId = atk };
+        skillData.CurrentAtkSkillId = atk;
+        skillData.SkillList.Clear();
         if (atkGroup > 0) skillData.SkillList.Add(atkGroup);
         skillData.SkillList.Add(tree.Select(t => t.Group).Where(g => g != atkGroup).Distinct());
         if (QueueGroup(p.Career) is > 0 and var queueGroup && !skillData.SkillList.Contains(queueGroup)) skillData.SkillList.Add(queueGroup);
         foreach (int attack in TreeAttackGroups(p.Career).Order())
             if (!skillData.SkillList.Contains(attack)) skillData.SkillList.Add(attack);
 
-        var plan = new SkillPlan { IsUnlock = true };
+        return atkGroup;
+    }
+
+    private void FillCurrentAssignments(DBSkillData skillData, SkillPlan plan, RoleProgress p)
+    {
+        plan.SkillAssigns.Clear();
         foreach (int group in skillData.SkillList)
             plan.SkillAssigns[group] = new SkillData { SkillId = group, SkillLevel = Level(p, group) };
+    }
+
+    private DBSkillData BuildFresh(GameSession session)
+    {
+        var p = session.Progress!;
+        var skillData = new DBSkillData { MaxPlanCount = PlanCount, CurrentPlanIndex = 0 };
+        int atkGroup = FillSkillList(skillData, p);
+        var plan = new SkillPlan { IsUnlock = true };
+        FillCurrentAssignments(skillData, plan, p);
         plan.SkillQueue[0] = new SkillData(); // the client pairs() it unguarded
         plan.ManualLoadSkill.Add(new SkillData()); // repeated load lists are read by the client even when empty
         plan.AutoLoadSkill.Add(new SkillData());
@@ -270,12 +293,16 @@ public sealed partial class SkillService
             skillData.SkillAssignPlans.Add(blank);
         }
 
-        var wheel = new SkillWheel { AtkSkillId = atk };
+        skillData.SkillWheel = new SkillWheel { AtkSkillId = skillData.CurrentAtkSkillId };
+        FillBar(skillData.SkillWheel, p);
+        skillData.OriginSkillWheel = skillData.SkillWheel.Clone();
+        return skillData;
+    }
+
+    private void FillBar(SkillWheel wheel, RoleProgress p)
+    {
         foreach (var (slot, group) in Bar(p))
             if (RealId(group, Level(p, group)) is var id and > 0) wheel.WhellSkills[slot] = new SkillWheelSlot { SkillConfigId = id, Enable = true };
-        skillData.SkillWheel = wheel;
-        skillData.OriginSkillWheel = wheel.Clone();
-        return skillData;
     }
 
     /// <summary>Load 5025 plans once per selected role, preserving the former single active progression plan.</summary>
@@ -462,17 +489,19 @@ public sealed partial class SkillService
     {
         if (session.Combat.SkillPlans == null) throw new InvalidOperationException("Skill plans must be loaded before use.");
         var state = session.Combat.SkillPlans!.Clone();
-        var current = state.SkillAssignPlans[state.CurrentPlanIndex];
-        current.SkillAssigns.Clear();
-        var generated = BuildFresh(session);
-        foreach (var (group, level) in generated.SkillAssignPlans[0].SkillAssigns) current.SkillAssigns[group] = level.Clone();
-        current.SkillPoints.Clear();
-        foreach (var (rank, points) in generated.SkillAssignPlans[0].SkillPoints) current.SkillPoints[rank] = points;
-        state.SkillList.Clear();
-        state.SkillList.Add(generated.SkillList);
+        // A buff can refresh the wheel during a cast. Rebuild the active assignments on the private copy.
+        // The loop below computes every plan's points. Blank plans are only needed when creating a fresh set.
+        var selected = state.SkillAssignPlans[state.CurrentPlanIndex];
+        var progress = session.Progress!;
+        FillSkillList(state, progress);
+        FillCurrentAssignments(state, selected, progress);
+        // SkillPoints and PruneLoads read only career, levels, learned skills and equipment grants.
+        // Each plan replaces the learned levels. Keep grants so a card's bar slot survives (#571).
+        var preview = new RoleProgress { Career = progress.Career, Level = progress.Level, JobLevel = progress.JobLevel };
+        foreach (var (group, level) in progress.GrantedSkills) preview.GrantedSkills[group] = level;
         foreach (var plan in state.SkillAssignPlans)
         {
-            foreach (var (old, replacement) in Replacements(session.Progress!.Career))
+            foreach (var (old, replacement) in Replacements(progress.Career))
             {
                 if (plan.SkillAssigns.TryGetValue(old, out var assignment))
                 {
@@ -483,12 +512,11 @@ public sealed partial class SkillService
                 foreach (var load in plan.ManualLoadSkill.Concat(plan.AutoLoadSkill).Concat(plan.SkillQueue.Values))
                     if (load.SkillId == old) load.SkillId = replacement;
             }
-            foreach (int group in generated.SkillList)
+            foreach (int group in state.SkillList)
                 if (!plan.SkillAssigns.ContainsKey(group))
-                    plan.SkillAssigns[group] = new SkillData { SkillId = group, SkillLevel = Initial(session.Progress!, group) };
-            var preview = CharacterService.GenreCloneProgress(session.Progress!);
+                    plan.SkillAssigns[group] = new SkillData { SkillId = group, SkillLevel = Initial(progress, group) };
             preview.Skills.Clear();
-            foreach (int group in generated.SkillList)
+            foreach (int group in state.SkillList)
                 if (plan.SkillAssigns.TryGetValue(group, out var assigned)
                     && assigned.SkillLevel > Initial(preview, group)) preview.Skills[group] = assigned.SkillLevel;
             plan.SkillPoints.Clear();
@@ -496,23 +524,19 @@ public sealed partial class SkillService
             // A rebuilt plan (a job change, an invalid saved plan) keeps no bar, Auto-Battle or queue slot for a skill
             // the plan no longer has: the client casts its AutoLoadSkill list as is and every cast came back 3002.
             PruneLoads(plan, preview);
-            CompactQueue(plan);
             if (plan.ManualLoadSkill.Count == 0) plan.ManualLoadSkill.Add(new SkillData());
             if (plan.AutoLoadSkill.Count == 0) plan.AutoLoadSkill.Add(new SkillData());
         }
-        state.CurrentAtkSkillId = generated.CurrentAtkSkillId;
-        state.SkillWheel = generated.SkillWheel;
-        state.OriginSkillWheel = generated.OriginSkillWheel;
-        var selected = state.SkillAssignPlans[state.CurrentPlanIndex];
+        state.SkillWheel = new SkillWheel { AtkSkillId = state.CurrentAtkSkillId };
         if (selected.ManualLoadSkill.Any(skill => skill.SkillId > 0))
         {
-            state.SkillWheel.WhellSkills.Clear();
             for (int slot = 1; slot <= Math.Min(BarSlots, selected.ManualLoadSkill.Count); slot++)
-                if (selected.ManualLoadSkill[slot - 1] is { SkillId: > 0 } skill && BarGroup(session.Progress!, skill.SkillId) is var group and > 0
-                    && RealId(group, group == skill.SkillId ? skill.SkillLevel : Level(session.Progress!, group)) is var id and > 0)
+                if (selected.ManualLoadSkill[slot - 1] is { SkillId: > 0 } skill && BarGroup(progress, skill.SkillId) is var group and > 0
+                    && RealId(group, group == skill.SkillId ? skill.SkillLevel : Level(progress, group)) is var id and > 0)
                     state.SkillWheel.WhellSkills[slot] = new SkillWheelSlot { SkillConfigId = id, Enable = true };
         }
-        if (selected.SkillQueue.Values.Any(skill => skill.SkillId > 0) && QueueGroup(session.Progress!.Career) is > 0 and var lineup
+        else FillBar(state.SkillWheel, progress);
+        if (selected.SkillQueue.Values.Any(skill => skill.SkillId > 0) && QueueGroup(progress.Career) is > 0 and var lineup
             && RealId(lineup, 1) is var lineupId and > 0)
         {
             state.SkillWheel.SkillQueue = new SkillWheelSlot { SkillConfigId = lineupId, Enable = true };
@@ -576,10 +600,11 @@ public sealed partial class SkillService
     /// LocalAllSkills), so these groups are learned at level 1 like the career's own attack. They are in no
     /// SkillTreeConfig row: a Swordman's is 10010 (1001001), not JobConfig._kSkillNormalID's 11000.
     /// </summary>
-    private HashSet<int> TreeAttackGroups(int career) => _treeAttacks.GetOrAdd(career, c => [.. JobAttackConfig.All(_data)
-        .Where(r => c == AnyCareer || r.JobId == c)
-        .Select(r => SkillConfig.Get(_data, r.SkillId) is { } row ? (int)row.SkillId : 0)
-        .Where(group => group > 0)]);
+    private HashSet<int> TreeAttackGroups(int career) => _treeAttacks.TryGetValue(career, out var known) ? known
+        : _treeAttacks.GetOrAdd(career, c => [.. JobAttackConfig.All(_data)
+            .Where(r => c == AnyCareer || r.JobId == c)
+            .Select(r => SkillConfig.Get(_data, r.SkillId) is { } row ? (int)row.SkillId : 0)
+            .Where(group => group > 0)]);
 
     private const int AnyCareer = 0;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, HashSet<int>> _treeAttacks = new();

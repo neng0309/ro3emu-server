@@ -19,6 +19,45 @@ public sealed class LoopLaneTests
 
     private static string Here(LoopShards shards) => $"{Thread.CurrentThread.Name}@{shards.Current}";
 
+    [Fact]
+    public async Task NestedFaultingHopKeepsTheCallingLanePermitAndAmbientState()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, threads: true);
+        var marker = new AsyncLocal<string?>();
+        await loop.StartAsync(default);
+        await loop.InvokeSharedAsync(async () =>
+        {
+            var parent = loop.CurrentWork;
+            marker.Value = "outer";
+            await shards.RunAsync(1, async () =>
+            {
+                var child = loop.CurrentWork;
+                Assert.NotSame(parent, child);
+                Assert.Equal("outer", marker.Value);
+                marker.Value = "inner";
+                await Assert.ThrowsAsync<InvalidOperationException>(() => shards.RunAsync(2, async () =>
+                {
+                    Assert.Equal("inner", marker.Value);
+                    marker.Value = "deep";
+                    await Task.Yield();
+                    Assert.Equal("game-loop-2@2", Here(shards));
+                    Assert.NotSame(child, loop.CurrentWork);
+                    throw new InvalidOperationException("test");
+                }));
+                Assert.Same(child, loop.CurrentWork);
+                Assert.Equal("inner", marker.Value);
+                Assert.Equal("game-loop-1@1", Here(shards));
+            });
+            Assert.Same(parent, loop.CurrentWork);
+            Assert.Equal("outer", marker.Value);
+            Assert.Equal("game-loop@0", Here(shards));
+            return true;
+        });
+        await loop.StopAsync(default);
+        Assert.True(loop.DrainStatus.Clean);
+    }
+
     [Theory]
     [InlineData(false, "game-loop@1", "game-loop@1")]
     [InlineData(true, "game-loop-1@1", "game-loop-1@1")]
@@ -405,6 +444,45 @@ public sealed class LoopLaneTests
     }
 
     private static readonly string[] EveryLane = ["game-loop-1@1", "game-loop-2@2", "game-loop@0"];
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MapPhasesPreserveTimerDeadlinesAndTheWorldCadence(bool stagger)
+    {
+        var clock = TestServer.CreateFakeClock();
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance, time: clock);
+        var shards = new LoopShards(loop, Options.Create(new ServerOptions
+        {
+            Loops = { MapLoops = 2, Threads = true, StaggerTicks = stagger },
+        }));
+        await loop.StartAsync(default);
+        var fired = new ConcurrentBag<int>();
+        try
+        {
+            await loop.InvokeSharedAsync(async () =>
+            {
+                for (int shard = 0; shard <= 2; shard++)
+                    await shards.RunAsync(shard, () =>
+                    {
+                        loop.Schedule(TimeSpan.FromMilliseconds(10), () => { fired.Add(shards.Current); return Task.CompletedTask; });
+                        return Task.CompletedTask;
+                    });
+            });
+            await loop.AdvanceAsync(TimeSpan.FromMilliseconds(9), clock.Advance);
+            Assert.Empty(fired);
+            await loop.AdvanceAsync(TimeSpan.FromMilliseconds(11), clock.Advance);
+            if (stagger) Assert.Equal([1], fired);
+            else Assert.Empty(fired);
+            await loop.AdvanceAsync(TimeSpan.FromMilliseconds(20), clock.Advance);
+            if (stagger) Assert.Equal([1, 2], fired.Order());
+            else Assert.Empty(fired);
+            await loop.AdvanceAsync(TimeSpan.FromMilliseconds(10), clock.Advance);
+            Assert.Equal([0, 1, 2], fired.Order());
+        }
+        finally { await loop.StopAsync(default); }
+        Assert.True(loop.DrainStatus.Clean);
+    }
 
     [Fact]
     public async Task AdvancingTheClockRunsTheDueTimersOfEveryLane()

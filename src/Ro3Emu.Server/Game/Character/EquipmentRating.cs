@@ -25,15 +25,16 @@ public static class EquipmentRating
     /// </summary>
     public static long Calculate(InvItem item, GameData data)
     {
-        if (item.Attrs is not { } attrs || attrs.GetValueOrDefault(AppraiseKey) != 1
+        if (item.AttributeOrZero(AppraiseKey) != 1
             || data.Row("ItemConfig", item.Entry) is not { } config || GameData.Int(config, "_iType") != 5)
             return 0;
 
-        decimal score = AttributePairs(attrs, data, 30, 60);
-        score += AttributePairs(attrs, data, 100, 140);
+        var weights = data.Derived("EquipmentRating.Weights", ReadWeights);
+        decimal score = AttributePairs(item, weights, 30, 60);
+        score += AttributePairs(item, weights, 100, 140);
 
         // The client parses the special slots as IDs, not attribute/value pairs (LC_ItemProtoParse.lua:430-450).
-        for (int slot = 0; slot < 10 && attrs.TryGetValue(80 + slot, out long id); slot++)
+        for (int slot = 0; slot < 10 && item.TryAttribute(80 + slot, out long id); slot++)
             if (data.Row("SpecialEffectConfig", id) is { } special)
                 score += GameData.Int(special, "_iPower");
 
@@ -41,17 +42,26 @@ public static class EquipmentRating
         return score >= long.MaxValue ? long.MaxValue : (long)score;
     }
 
-    private static decimal AttributePairs(Dictionary<int, long> attrs, GameData data, int keyStart, int valueStart)
+    // Keep the original decimal conversion. A double round-trip can change a score at a half.
+    private static Dictionary<long, decimal> ReadWeights(GameData data)
+    {
+        var weights = new Dictionary<long, decimal>();
+        foreach (var key in data.Table("AttributeConfig").Keys)
+            if (long.TryParse(key, out long id) && data.Row("AttributeConfig", id) is { } attribute
+                && attribute.TryGetProperty("_iPower", out JsonElement power)
+                && power.ValueKind == JsonValueKind.Number && power.TryGetDecimal(out decimal weight))
+                weights[id] = weight;
+        return weights;
+    }
+
+    private static decimal AttributePairs(InvItem item, Dictionary<long, decimal> weights, int keyStart, int valueStart)
     {
         decimal score = 0;
         for (int slot = 0; slot < 20; slot++)
         {
-            if (!attrs.TryGetValue(keyStart + slot, out long id)
-                || !attrs.TryGetValue(valueStart + slot, out long value)) break;
-            if (data.Row("AttributeConfig", id) is { } attribute
-                && attribute.TryGetProperty("_iPower", out JsonElement power)
-                && power.ValueKind == JsonValueKind.Number && power.TryGetDecimal(out decimal weight))
-                score += value * weight;
+            if (!item.TryAttribute(keyStart + slot, out long id)
+                || !item.TryAttribute(valueStart + slot, out long value)) break;
+            if (weights.TryGetValue(id, out decimal weight)) score += value * weight;
         }
         return score;
     }

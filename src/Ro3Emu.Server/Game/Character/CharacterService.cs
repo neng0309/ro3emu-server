@@ -277,6 +277,7 @@ public sealed partial class CharacterService(RoleStore roles, ItemStore itemStor
     public Task RefreshStatsAsync(GameSession session) => _stats.RefreshStatsAsync(session);
     public Task RefreshBuffStatsAsync(GameSession session) => _stats.RefreshBuffStatsAsync(session);
     public Task SetHpSpAsync(GameSession session, long? hp, long? sp) => _stats.SetHpSpAsync(session, hp, sp);
+    internal Task RestoreSpPercentAsync(GameSession session, double percent) => _stats.RestoreSpPercentAsync(session, percent);
     internal static void AddGroupedConversion(Dictionary<int, double> raw, int grouped, Data.Config.AttributeConversionConfig conversion) =>
         CharacterStatsService.AddGroupedConversion(raw, grouped, conversion);
     internal StatSheet ApplySpeedOverflow(Dictionary<int, double> raw, StatSheet sheet) => _stats.ApplySpeedOverflow(raw, sheet);
@@ -375,7 +376,6 @@ public sealed partial class CharacterService(RoleStore roles, ItemStore itemStor
     internal void LoadEquipmentPlans(GameSession session) => _inventory.LoadEquipmentPlans(session);
     internal static bool PruneEquipmentPlans(GameSession session) => CharacterInventoryService.PruneEquipmentPlans(session);
     internal static IEnumerable<InvItem> Equipped(GameSession session) => CharacterInventoryService.Equipped(session);
-    internal DBPackInfo FullPack(IEnumerable<InvItem> items, GameSession? session = null) => _inventory.FullPack(items, session);
     internal int PackCapacity(int pack) => _inventory.PackCapacity(pack);
     internal Dictionary<int, int> CurrentUseTimes(DBItemsInfo bag) => _inventory.CurrentUseTimes(bag);
     internal static long NextSort(GameSession session, int pack) => CharacterInventoryService.NextSort(session, pack);

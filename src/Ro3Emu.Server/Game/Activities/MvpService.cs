@@ -753,9 +753,7 @@ public sealed partial class MvpService : IShardTicker
         var taskPlans = online.ToDictionary(pair => pair.Key,
             pair => _tasks.StageMvpParticipant(pair.Value, parentSource, st.Def.NpcId, st.Stats.TryGetValue(pair.Key, out var me)
                 && me.TeamId != 0 && st.Stats.Any(other => other.Key != pair.Key && other.Value.TeamId == me.TeamId)));
-        var counters = new Dictionary<long, MVPPlayerInfo>();
-        foreach (long player in online.Keys)
-            counters[player] = (await LoadCountersAsync(player)).Info;
+        var counters = await ParticipantCountersAsync(online.Keys);
         // Counts before this kill decide the decay; offline participants have no loaded counters (inferred: not capped).
         // Testing UnlimitedRewards (TEST AID, not original): no count is checked or spent, so nobody is capped.
         bool unlimited = _testing.UnlimitedRewards;
@@ -768,7 +766,7 @@ public sealed partial class MvpService : IShardTicker
                 && (Remaining(c, MVP_AWARD_TYPE.Team) <= 0 || Remaining(c, MVP_AWARD_TYPE.Join) <= 0), capped => DecayPercent(_data, capped));
         var (rarePlayer, rareTeam) = RollMvpAwards(st, killer, online, counters, teamsRanked, awards, unlimited);
         var nextDeaths = st.DeadMs.Append(deadMs).TakeLast(20).ToArray();
-        var (builder, obligations) = BuildMvpSettlementPlan(st, deadMs, parentSource, nextDeaths, online, counters, taskPlans, awards);
+        var (builder, obligations) = await BuildMvpSettlementPlanAsync(st, deadMs, parentSource, nextDeaths, online, counters, taskPlans, awards);
         await builder.CommitAsync(_accounts, "mvp/kill-settlement", _ =>
         {
             foreach (var plan in taskPlans.Values) plan?.Apply();
@@ -837,20 +835,16 @@ public sealed partial class MvpService : IShardTicker
         return (rarePlayer, rareTeam);
     }
 
-    private (RoleItemPlanBuilder Builder, List<MvpObligationRow> Obligations) BuildMvpSettlementPlan(State st, long deadMs,
+    private async Task<(RoleItemPlanBuilder Builder, List<MvpObligationRow> Obligations)> BuildMvpSettlementPlanAsync(State st, long deadMs,
         string parentSource, long[] nextDeaths, Dictionary<long, GameSession> online, Dictionary<long, MVPPlayerInfo> counters,
         Dictionary<long, CharacterService.FirstCardSightPlan?> taskPlans, Dictionary<long, List<MVPPlayerAwardItem>> awards)
     {
-        var builder = new RoleItemPlanBuilder(_accounts);
-        builder.Add(new MvpSettlementPlan(parentSource, st.Def.CfgId, deadMs));
-        if (st.Runtime.LineNumber == 1)
-            builder.Add(new MvpWritePlan(st.Def.CfgId, (int)MVP_STATE.Reborn, deadMs, string.Join(',', nextDeaths)));
-        builder.Add(new MvpWritePlan(st.Def.CfgId, deadMs));
-        var obligations = new List<MvpObligationRow>();
+        var settlement = new MvpSettlementPlan(parentSource, st.Def.CfgId, deadMs);
+        var state = st.Runtime.LineNumber == 1
+            ? new MvpWritePlan(st.Def.CfgId, (int)MVP_STATE.Reborn, deadMs, string.Join(',', nextDeaths)) : null;
+        var obligations = new List<MvpObligationRow>(online.Count);
         foreach (var player in online.Keys)
         {
-            AddCounterWrites(builder, counters[player]);
-            taskPlans[player]?.Persist(builder);
             var items = awards[player];
             var ntf = new MVPResultNtf { CfgId = st.Def.CfgId, PlayerInfo = counters[player].Clone() };
             ntf.Awards.Add(items);
@@ -858,7 +852,29 @@ public sealed partial class MvpService : IShardTicker
             obligations.Add(new(parentSource + "/" + player, st.Def.CfgId, deadMs, player,
                 JsonSerializer.SerializeToUtf8Bytes(grants), ntf.ToByteArray()));
         }
-        if (obligations.Count > 0) builder.Add(RoleObligations<MvpObligationRow>.CreatePlan(obligations));
+        var create = obligations.Count > 0 ? RoleObligations<MvpObligationRow>.CreatePlan(obligations) : null;
+
+        // The settlement, line and recipient keys remain reserved across the read. Keep the original write order.
+        var keys = settlement.EntityWrites.Concat(state?.EntityWrites ?? []).Concat(create?.EntityWrites ?? []).ToArray();
+        var revisions = await _accounts.ReadAsync<OwnerRevisionValue[]>(new OwnerRevisionsReadPlan(keys));
+        var builder = new RoleItemPlanBuilder(_accounts);
+        foreach (var revision in revisions) builder.CaptureEntity(revision.Key, revision);
+        builder.Add(settlement);
+        if (state != null) builder.Add(state);
+        builder.Add(new MvpWritePlan(st.Def.CfgId, deadMs));
+        foreach (var player in online.Keys)
+        {
+            AddCounterWrites(builder, counters[player]);
+            taskPlans[player]?.Persist(builder);
+        }
+        if (create != null) builder.Add(create);
+        AttachSettlementEconomy(builder, st, deadMs, parentSource, obligations);
+        return (builder, obligations);
+    }
+
+    private void AttachSettlementEconomy(RoleItemPlanBuilder builder, State st, long deadMs, string parentSource,
+        List<MvpObligationRow> obligations)
+    {
         var catalog = EventEconomy.Catalog(_data);
         var minted = obligations.SelectMany(row => JsonSerializer.Deserialize<AwardGrant[]>(row.Awards)!
             .Where(grant => grant.Entry is not (100 or 101))
@@ -883,7 +899,6 @@ public sealed partial class MvpService : IShardTicker
                     }).ToArray()
                 })));
         }
-        return (builder, obligations);
     }
 
     internal sealed record RankedTeam(long Key, long Leader, List<long> Members, long Score, bool Decayed);
@@ -1101,8 +1116,11 @@ public sealed partial class MvpService : IShardTicker
         {
             using var scope = _loop.Owners is { } owners ? await owners.EnterAsync("mvp/state", StateKey(st)) : null;
             if (onlyIfReborn && st.Phase != MVP_STATE.Reborn) return;
+            var write = new MvpWritePlan(st.Def.CfgId, (int)phase, time, string.Join(',', st.DeadMs));
+            var revision = await _accounts.ReadAsync<OwnerRevisionValue>(new OwnerRevisionReadPlan(write.EntityWrites.Single()));
             var builder = new RoleItemPlanBuilder(_accounts);
-            builder.Add(new MvpWritePlan(st.Def.CfgId, (int)phase, time, string.Join(',', st.DeadMs)));
+            builder.CaptureEntity(revision.Key, revision);
+            builder.Add(write);
             await builder.CommitAsync(_accounts, "mvp/state");
         }
         else if (onlyIfReborn && st.Phase != MVP_STATE.Reborn) return;
@@ -1110,11 +1128,29 @@ public sealed partial class MvpService : IShardTicker
         st.StateTimeMs = time;
     }
 
-    /// <summary>The player's shared daily counters (and banks), projected at 05:00; a mutation persists the reset.</summary>
+    private async Task<Dictionary<long, MVPPlayerInfo>> ParticipantCountersAsync(Dictionary<long, GameSession>.KeyCollection players)
+    {
+        var counters = new Dictionary<long, MVPPlayerInfo>(players.Count);
+        if (players.Count <= 1)
+        {
+            foreach (long player in players) counters.Add(player, (await LoadCountersAsync(player)).Info);
+            return counters;
+        }
+        var rows = await _accounts.ReadAsync<Dictionary<long, MvpCounterRead?>>(new MvpCountersReadPlan(players));
+        foreach (long player in players) counters.Add(player, ProjectCounters(player, rows[player]).Info);
+        return counters;
+    }
+
     private async Task<(MVPPlayerInfo Info, bool Reset)> LoadCountersAsync(long player)
     {
-        var info = new MVPPlayerInfo { PlayerId = player };
         var read = await _accounts.ReadAsync<MvpCounterRead?>(new MvpReadPlan(MvpReadKind.Counters, player));
+        return ProjectCounters(player, read);
+    }
+
+    /// <summary>The player's shared daily counters (and banks), projected at 05:00; a mutation persists the reset.</summary>
+    private (MVPPlayerInfo Info, bool Reset) ProjectCounters(long player, MvpCounterRead? read)
+    {
+        var info = new MVPPlayerInfo { PlayerId = player };
         if (read?.Counters is { } row)
         {
             info.FirstNum = row.First;
@@ -1174,6 +1210,8 @@ public sealed partial class MvpService : IShardTicker
         using (var held = await CharacterService.Lock(session, [RoleObligations<MvpObligationRow>.Key(row.SourceKey, row.RoleId)]))
         {
             if (session.Role?.Id != row.PlayerId) return false;
+            var delivery = RoleObligations<MvpObligationRow>.DeliverPlan(row);
+            var revision = await _accounts.ReadAsync<OwnerRevisionValue>(new OwnerRevisionReadPlan(delivery.EntityWrites.Single()));
             var grants = JsonSerializer.Deserialize<AwardGrant[]>(row.Awards)
                 ?? throw new InvalidDataException("Invalid frozen MVP award obligation.");
             var economy = grants.Any(grant => grant.Entry is not (100 or 101))
@@ -1186,7 +1224,8 @@ public sealed partial class MvpService : IShardTicker
                     }) : null;
             if (!await _character.ApplyAwardAsync(session, new AwardPlan(0, 0, grants), persist: builder =>
                 {
-                    builder.Add(RoleObligations<MvpObligationRow>.DeliverPlan(row));
+                    builder.CaptureEntity(revision.Key, revision);
+                    builder.Add(delivery);
                     if (economy != null) builder.WithEventEconomy(economy);
                 }, stateLockHeld: true)) return false;
         }

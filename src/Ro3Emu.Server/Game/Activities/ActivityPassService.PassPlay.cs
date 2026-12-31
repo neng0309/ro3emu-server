@@ -1,4 +1,5 @@
 using System.Globalization;
+using Romsg;
 using Ro3Emu.Server.Data;
 
 namespace Ro3Emu.Server.Game;
@@ -235,7 +236,7 @@ public sealed partial class ActivityPassService
         long dungeons, long mvps, long quest)
     {
         long role = session.Role!.Id;
-        var runtime = CloneRuntime(session);
+        var runtime = session.Activities.ActivityRuntime!.CopyForPass();
         var play = runtime.PassPlay ??= new PassPlayState();
         var (day, week) = PassPeriod(_clock.GetLocalNow());
         bool dirty = Roll(play, role, day, week);
@@ -272,8 +273,9 @@ public sealed partial class ActivityPassService
         {
             // Only a challenge that moves makes the state dirty: once the kill challenges are done a kill changes nothing
             // (and KillChangesNothing then skips the event before it gets here).
-            foreach (var c in DailyChallenges.Where(c => c.Goal == goal && play.Daily.Contains(c.Id) && !play.DailyDone.Contains(c.Id)))
+            foreach (var c in DailyChallenges)
             {
+                if (c.Goal != goal || !play.Daily.Contains(c.Id) || play.DailyDone.Contains(c.Id)) continue;
                 long was = play.DailyProgress.GetValueOrDefault(c.Id);
                 long now = play.DailyProgress[c.Id] = Math.Min(c.Target, was + count);
                 dirty |= now != was;
@@ -282,8 +284,9 @@ public sealed partial class ActivityPassService
                 challengeExp += PassDailyReward;
                 notices.Add($"Daily challenge done: {c.Text}, +{PassDailyReward} Pass EXP");
             }
-            foreach (var c in WeeklyChallenges.Where(c => c.Goal == goal && !play.WeeklyDone.Contains(c.Id)))
+            foreach (var c in WeeklyChallenges)
             {
+                if (c.Goal != goal || play.WeeklyDone.Contains(c.Id)) continue;
                 long was = play.WeeklyProgress.GetValueOrDefault(c.Id);
                 long now = play.WeeklyProgress[c.Id] = Math.Min(c.Target, was + count);
                 dirty |= now != was;
@@ -294,9 +297,9 @@ public sealed partial class ActivityPassService
             }
         }
         // Play on 5 days counts on the first event of a day (Roll), so check it here too.
-        foreach (var c in WeeklyChallenges.Where(c => c.Goal == PassGoal.LoginDays && !play.WeeklyDone.Contains(c.Id)
-            && play.WeeklyProgress.GetValueOrDefault(c.Id) >= c.Target))
+        foreach (var c in WeeklyChallenges)
         {
+            if (c.Goal != PassGoal.LoginDays || play.WeeklyDone.Contains(c.Id) || play.WeeklyProgress.GetValueOrDefault(c.Id) < c.Target) continue;
             play.WeeklyDone.Add(c.Id);
             challengeExp += PassWeeklyReward;
             notices.Add($"Weekly challenge done: {c.Text}, +{PassWeeklyReward} Pass EXP");
@@ -373,12 +376,12 @@ public sealed partial class ActivityPassService
     {
         if (_character.FieldCheckpoints is not { } checkpoints || session.FieldGains is not { Dirty: true }) return false;
         bool deferred;
+        DBNewActivityInfo previous;
         using (await CharacterService.LockAsync(session, flush: false))
         {
-            AwardGrant[] grants = [new(PassExpCurrency, exp)];
-            if (session.Progress == null || session.Activities.NewActivities == null || !PassFoldIsPlain(session, grants)) return false;
-            var next = session.Activities.NewActivities.Clone();
-            FoldPassLevels(session, next, runtime, grants);
+            if (session.Progress == null || session.Activities.NewActivities is not { } live) return false;
+            previous = live;
+            if (!TryStageKillPass(session, live, runtime, exp, out var next)) return false;
             deferred = checkpoints.TryDeferPassExp(session, PassExpCurrency, exp, () =>
             {
                 session.Progress.Currency[PassExpCurrency] = checked(session.Progress.Currency.GetValueOrDefault(PassExpCurrency) + exp);
@@ -392,22 +395,33 @@ public sealed partial class ActivityPassService
         var notice = new Romsg.GetRewardNotify { TargetUid = session.Role?.Id ?? 0, RewardType = { 1 } };
         notice.Rewards.Add(_character.ItemInfo(new Accounts.InvItem { Entry = PassExpCurrency, Stack = exp }));
         await session.SendGameAsync(CharacterService.GetRewardNotify, notice);
-        await _activities.SyncAsync(session);
+        await _activities.SyncAfterPassAsync(session, previous);
         return true;
     }
 
-    /// <summary>Whether a grant's pass EXP only moves pass levels in place (FoldPassLevels writes nothing elsewhere).</summary>
-    private bool PassFoldIsPlain(GameSession session, IReadOnlyList<AwardGrant> grants)
+    // Validate all affected passes before changing even the staged runtime. A reset, purchase,
+    // activation or final level still needs the ordinary award transaction.
+    private bool TryStageKillPass(GameSession session, DBNewActivityInfo live, ActivityRuntimeState runtime,
+        int exp, out DBNewActivityInfo next)
     {
+        next = live;
+        List<PassLevelPlan>? changes = null;
         foreach (long activityId in PassIds)
         {
             if (PassConfig(activityId) is not { } config) continue;
             var pass = new Data.Config.BattlePassConfig(config);
-            long granted = grants.Where(g => g.Entry == pass.ExpCurrencyId).Sum(g => (long)g.Count);
-            if (granted <= 0 || PlanPassLevel(session, activityId, granted) is not { } plan) continue;
+            if (pass.ExpCurrencyId != PassExpCurrency || PlanPassLevel(session, activityId, exp) is not { } plan) continue;
             int max = checked((int)pass.MaxLevel);
-            int level = session.Activities.NewActivities!.ActivityInfo[activityId].ActivityParam.BattlePass.Level;
+            int level = live.ActivityInfo[activityId].ActivityParam.BattlePass.Level;
             if (plan.Reset || plan.Activate || plan.Costs.Length > 0 || plan.Level >= max && level < max) return false;
+            (changes ??= []).Add(plan);
+        }
+        if (changes == null) return true;
+        next = NewActivityService.CopyCalendarIndex(live);
+        foreach (var plan in changes)
+        {
+            next.ActivityInfo[plan.ActivityId] = live.ActivityInfo[plan.ActivityId].Clone();
+            Apply(plan, next, runtime);
         }
         return true;
     }
@@ -461,11 +475,46 @@ public sealed partial class ActivityPassService
 public sealed partial class ActivityRuntimeState
 {
     public PassPlayState? PassPlay { get; set; }
+
+    // Staging must not publish mutable state before the field checkpoint accepts it. Copy the
+    // runtime directly instead of round-tripping all of its dictionaries through JSON per kill.
+    internal ActivityRuntimeState CopyForPass()
+    {
+        var copy = new ActivityRuntimeState
+        {
+            EveSettledCycleStart = EveSettledCycleStart,
+            AdventureTreasure = AdventureTreasure.Copy(),
+            PassPlay = PassPlay?.Copy()
+        };
+        foreach (var (id, value) in PassProgress) copy.PassProgress[id] = new PassProgressRuntime
+        {
+            Initialized = value.Initialized, LastBalance = value.LastBalance, ActivityInstance = value.ActivityInstance
+        };
+        foreach (var (id, value) in MonthCards) copy.MonthCards[id] = new MonthCardRuntime { ClaimedDay = value.ClaimedDay };
+        foreach (var (id, value) in Purchases) copy.Purchases[id] = new PurchaseRecord { Total = value.Total, Day = value.Day, DayCount = value.DayCount };
+        foreach (var (id, value) in AdventureFragmentAsks) copy.AdventureFragmentAsks[id] = new AdventureFragmentAsk
+        {
+            Owner = value.Owner, Item = value.Item, Created = value.Created, Finished = value.Finished
+        };
+        return copy;
+    }
 }
 
 /// <summary>A role's pass challenges and EXP caps for the current day and week.</summary>
 public sealed class PassPlayState
 {
+    internal PassPlayState Copy()
+    {
+        var copy = (PassPlayState)MemberwiseClone();
+        copy.Daily = [.. Daily];
+        copy.DailyDone = [.. DailyDone];
+        copy.WeeklyDone = [.. WeeklyDone];
+        copy.ChaptersPaid = [.. ChaptersPaid];
+        copy.DailyProgress = new(DailyProgress);
+        copy.WeeklyProgress = new(WeeklyProgress);
+        return copy;
+    }
+
     public long Day { get; set; }
     public long Week { get; set; }
     public long LastPlayedDay { get; set; }
